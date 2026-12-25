@@ -1,0 +1,4861 @@
+diff --git a/NOTICE b/NOTICE
+index dd326f6..1b2fe20 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -164,3 +164,21 @@ explicitly labelled as such. Build-tool inputs are not a fully pinned closure.
+ The original v1.1.8 recipe and component source versions remain available;
+ precise collected and uncollected input URLs and limitations are in SOURCES.json.
+ The retired Windows binary gaps above do not describe the new source-built supply.
++
++Music source integration references
++-----------------------------------
++Bili FM (https://github.com/vst93/bili-fm), by vst93 and contributors
++License: Apache-2.0
++The Bilibili search, video-part, and audio-track selection behavior in
++lib/services/music_source_service.dart was reimplemented in Dart from the
++public endpoints and field mappings documented by that project.
++
++Listen 1 (https://github.com/listen1/listen1), by Listen1 contributors
++License: MIT
++The multi-source music search, temporary playback URL resolution, and local
++music library behavior in lib/services/music_source_service.dart and
++lib/services/music_library.dart was reimplemented in Dart from that project.
++
++No upstream runtime, server, or source file is bundled. License texts are kept
++under licenses/music/. Provider names and trademarks belong to their owners;
++XMPlus is not affiliated with or endorsed by these projects or providers.
+diff --git b/lib/models/music_models.dart b/lib/models/music_models.dart
+new file mode 100644
+index 0000000..648b807
+--- /dev/null
++++ b/lib/models/music_models.dart
+@@ -0,0 +1,97 @@
++/// Shared models for the music sources added to XMPlus.
++///
++/// The original Listen1 and Bili FM implementations use different runtimes.
++/// These small, immutable models keep their data at the playback boundary so
++/// every source can use XMPlus's existing queue and audio controls.
++library;
++
++enum MusicSource { bilibili, netease, qq }
++
++extension MusicSourceKey on MusicSource {
++  String get key => name;
++
++  static MusicSource? tryParse(Object? value) {
++    if (value is! String) return null;
++    for (final source in MusicSource.values) {
++      if (source.name == value) return source;
++    }
++    return null;
++  }
++}
++
++class MusicSourceException implements Exception {
++  const MusicSourceException(this.code, this.message);
++
++  final String code, message;
++
++  @override
++  String toString() => message;
++}
++
++class BiliSearchResult {
++  const BiliSearchResult({
++    required this.bvid,
++    required this.aid,
++    required this.title,
++    required this.author,
++    required this.coverUrl,
++    required this.duration,
++    required this.playCount,
++    this.description = '',
++  });
++
++  final String bvid, title, author, description;
++  final int aid, playCount;
++  final Uri coverUrl;
++  final Duration duration;
++}
++
++class BiliSearchPage {
++  const BiliSearchPage({required this.items, required this.hasMore});
++
++  final List<BiliSearchResult> items;
++  final bool hasMore;
++}
++
++class BiliPart {
++  const BiliPart({
++    required this.cid,
++    required this.page,
++    required this.title,
++    required this.duration,
++  });
++
++  final int cid, page;
++  final String title;
++  final Duration duration;
++}
++
++class BiliVideo {
++  const BiliVideo({
++    required this.bvid,
++    required this.aid,
++    required this.title,
++    required this.description,
++    required this.author,
++    required this.coverUrl,
++    required this.duration,
++    required this.parts,
++    required this.viewCount,
++    required this.likeCount,
++    required this.coinCount,
++    required this.favoriteCount,
++  });
++
++  final String bvid, title, description, author;
++  final int aid, viewCount, likeCount, coinCount, favoriteCount;
++  final Uri coverUrl;
++  final Duration duration;
++  final List<BiliPart> parts;
++}
++
++class ExternalAudio {
++  const ExternalAudio({required this.uri, this.headers = const {}});
++
++  final Uri uri;
++  final Map<String, String> headers;
++}
+diff --git a/lib/models/xmly_models.dart b/lib/models/xmly_models.dart
+index cc1123b..0d770d0 100644
+--- a/lib/models/xmly_models.dart
++++ b/lib/models/xmly_models.dart
+@@ -381,7 +381,7 @@ class Album {
+ }
+ 
+ class Track {
+-  final String id, title, artist, album, albumId, intro;
++  final String id, source, title, artist, album, albumId, intro;
+   final double duration;
+   final int? orderNo, episode;
+   final bool? isPaid, isAuthorized;
+@@ -401,15 +401,86 @@ class Track {
+     this.coverUrl,
+     this.intro = '',
+     Map<String, dynamic> raw = const {},
+-  }) : id = 'xmly:${xmlyIdentifier(id)}',
++  }) : source = 'xmly',
++       id = 'xmly:${xmlyIdentifier(id)}',
+        albumId = albumId.isEmpty ? '' : xmlyIdentifier(albumId),
+        duration = duration.isFinite && duration >= 0 ? duration : 0,
+        raw = Map.unmodifiable(_publicRaw(raw)) {
+     AppLog.instance.trace("lib/models/xmly_models.dart::Track.new");
+   }
++  Track._external({
++    required this.id,
++    required this.source,
++    this.title = '',
++    this.artist = '',
++    this.album = '',
++    this.albumId = '',
++    this.duration = 0,
++    this.coverUrl,
++    this.intro = '',
++    required this.raw,
++  }) : orderNo = null,
++       episode = null,
++       isPaid = null,
++       isAuthorized = null {
++    AppLog.instance.trace("lib/models/xmly_models.dart::Track._external");
++  }
++
++  /// A track owned by a non-Ximalaya provider (Bilibili, NetEase, QQ Music).
++  ///
++  /// External tracks never use Ximalaya account, download, or history APIs.
++  /// [id] is namespaced with [source] so persisted queues can tell providers
++  /// apart without changing the existing `xmly:<number>` identifiers.
++  factory Track.external({
++    required String source,
++    required String id,
++    String title = '',
++    String artist = '',
++    String album = '',
++    String albumId = '',
++    double duration = 0,
++    Uri? coverUrl,
++    String intro = '',
++    Map<String, dynamic> raw = const {},
++  }) {
++    if (!RegExp(r'^[a-z][a-z0-9_]*$').hasMatch(source) || source == 'xmly') {
++      throw ArgumentError.value(source, 'source', '无效的音乐来源');
++    }
++    final value = id.trim();
++    if (value.isEmpty) throw ArgumentError.value(id, 'id', '音乐标识不能为空');
++    final namespaced = value.startsWith('$source:') ? value : '$source:$value';
++    return Track._external(
++      id: namespaced,
++      source: source,
++      title: title,
++      artist: artist,
++      album: album,
++      albumId: albumId,
++      duration: duration.isFinite && duration >= 0 ? duration : 0,
++      coverUrl: coverUrl,
++      intro: intro,
++      raw: Map.unmodifiable({...raw, 'source': source}),
++    );
++  }
++
++  bool get isXmly {
++    AppLog.instance.trace("lib/models/xmly_models.dart::Track.isXmly.get");
++    return source == 'xmly';
++  }
++
++  bool get isExternal {
++    AppLog.instance.trace("lib/models/xmly_models.dart::Track.isExternal.get");
++    return source != 'xmly';
++  }
++
++  String get externalId {
++    AppLog.instance.trace("lib/models/xmly_models.dart::Track.externalId.get");
++    return isExternal ? id.substring(source.length + 1) : '';
++  }
++
+   String get number {
+     AppLog.instance.trace("lib/models/xmly_models.dart::Track.number.get");
+-    return id.substring(5);
++    return isExternal ? id.substring(source.length + 1) : id.substring(5);
+   }
+ 
+   int? get likes {
+@@ -473,10 +544,33 @@ class Track {
+     AppLog.instance.trace(
+       "lib/models/xmly_models.dart::Track.factory:fromJson",
+     );
++    final id = _text(value['id']);
++    final raw = xmlyMap(value['raw']);
++    final storedSource = value['source'];
++    final prefix = id.contains(':') ? id.split(':').first : '';
++    final source = storedSource is String && storedSource.isNotEmpty
++        ? storedSource
++        : (prefix.isNotEmpty && prefix != 'xmly' ? prefix : 'xmly');
++    if (source != 'xmly' && id.startsWith('$source:')) {
++      return Track.external(
++        source: source,
++        id: id,
++        title: _text(value['title']),
++        artist: _text(value['artist']),
++        album: _text(value['album']),
++        albumId: _text(value['album_id']),
++        duration: value['duration'] is num
++            ? (value['duration'] as num).toDouble()
++            : 0,
++        coverUrl: _cover(value),
++        intro: _text(value['intro']),
++        raw: raw,
++      );
++    }
+     return Track(
+-      id: _text(value['id']),
++      id: id,
+       title: _text(value['title']),
+-      artist: _anchorNickname(xmlyMap(value['raw'])),
++      artist: _anchorNickname(raw),
+       album: _text(value['album']),
+       albumId: _text(value['album_id']),
+       duration: value['duration'] is num
+@@ -488,13 +582,14 @@ class Track {
+       isAuthorized: _flag(value['is_authorized']),
+       coverUrl: _cover(value),
+       intro: _text(value['intro']),
+-      raw: xmlyMap(value['raw']),
++      raw: raw,
+     );
+   }
+   Map<String, dynamic> toJson() {
+     AppLog.instance.trace("lib/models/xmly_models.dart::Track.toJson");
+     return {
+       'id': id,
++      if (isExternal) 'source': source,
+       'title': title,
+       'artist': artist,
+       'album': album,
+@@ -536,8 +631,15 @@ class PlaybackQueue {
+         (tracks.isNotEmpty && cursor < 0)) {
+       throw const FormatException('播放队列损坏');
+     }
+-    if (!const {'album', 'updates', 'custom'}.contains(this.source) ||
+-        (this.source == 'album') != sourceAlbumId.isNotEmpty) {
++    if (!const {
++          'album',
++          'updates',
++          'custom',
++          'external',
++        }.contains(this.source) ||
++        (this.source == 'album') != sourceAlbumId.isNotEmpty ||
++        (this.source == 'external' &&
++            tracks.any((track) => !track.isExternal))) {
+       throw const FormatException('播放队列来源损坏');
+     }
+     if (sourceAlbumId.isNotEmpty &&
+diff --git a/lib/pages/home_page.dart b/lib/pages/home_page.dart
+index ef260e8..fb4ce9c 100644
+--- a/lib/pages/home_page.dart
++++ b/lib/pages/home_page.dart
+@@ -733,13 +733,46 @@ class _HomePageState extends State<HomePage> {
+ 
+         final theme = Theme.of(context);
+         final colors = theme.colorScheme;
+-        final title = Text(
+-          '发现好声音',
+-          style: theme.textTheme.headlineLarge?.copyWith(
+-            fontSize: 30,
+-            fontWeight: FontWeight.w600,
+-            letterSpacing: .5,
+-          ),
++        final title = Column(
++          crossAxisAlignment: CrossAxisAlignment.start,
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            Row(
++              mainAxisSize: MainAxisSize.min,
++              children: [
++                Icon(
++                  Icons.auto_awesome_rounded,
++                  size: 16,
++                  color: colors.primary,
++                ),
++                const SizedBox(width: 6),
++                Text(
++                  '每日精选',
++                  style: theme.textTheme.labelMedium?.copyWith(
++                    color: colors.primary,
++                    fontWeight: FontWeight.w700,
++                    letterSpacing: .6,
++                  ),
++                ),
++              ],
++            ),
++            const SizedBox(height: 6),
++            Text(
++              '发现好声音',
++              style: theme.textTheme.headlineLarge?.copyWith(
++                fontSize: 30,
++                fontWeight: FontWeight.w700,
++                letterSpacing: .3,
++              ),
++            ),
++            const SizedBox(height: 4),
++            Text(
++              '专辑、播客与有声书，都在这里',
++              style: theme.textTheme.bodySmall?.copyWith(
++                color: colors.onSurfaceVariant,
++              ),
++            ),
++          ],
+         );
+         final search = Row(
+           children: [
+@@ -748,12 +781,15 @@ class _HomePageState extends State<HomePage> {
+                 onPressed: _search,
+                 style: FilledButton.styleFrom(
+                   alignment: Alignment.centerLeft,
+-                  backgroundColor: colors.surfaceContainerHigh,
++                  backgroundColor: colors.surface.withValues(alpha: .82),
+                   foregroundColor: colors.onSurfaceVariant,
+                   padding: const EdgeInsets.symmetric(
+                     horizontal: 18,
+                     vertical: 14,
+                   ),
++                  shape: RoundedRectangleBorder(
++                    borderRadius: BorderRadius.circular(16),
++                  ),
+                 ),
+                 icon: const AppIcon(Icons.search, size: 20),
+                 label: const AdaptiveText('搜索专辑、声音、主播'),
+@@ -779,22 +815,48 @@ class _HomePageState extends State<HomePage> {
+               ),
+           ],
+         );
+-        if (constraints.maxWidth <
+-            720 * MediaQuery.textScalerOf(context).scale(14) / 14) {
+-          return Column(
+-            crossAxisAlignment: CrossAxisAlignment.start,
+-            children: [title, const SizedBox(height: 16), search],
+-          );
+-        }
+-        return Row(
+-          children: [
+-            Expanded(child: title),
+-            const SizedBox(width: 32),
+-            SizedBox(
+-              width: (constraints.maxWidth * .45).clamp(320.0, 560.0),
+-              child: search,
++        final compact =
++            constraints.maxWidth <
++            720 * MediaQuery.textScalerOf(context).scale(14) / 14;
++        return Container(
++          decoration: BoxDecoration(
++            borderRadius: BorderRadius.circular(26),
++            gradient: LinearGradient(
++              begin: Alignment.topLeft,
++              end: Alignment.bottomRight,
++              colors: [
++                colors.primaryContainer.withValues(alpha: .9),
++                colors.surfaceContainerLow,
++                colors.tertiaryContainer.withValues(alpha: .5),
++              ],
+             ),
+-          ],
++            border: Border.all(
++              color: colors.outlineVariant.withValues(alpha: .55),
++            ),
++            boxShadow: [
++              BoxShadow(
++                color: colors.shadow.withValues(alpha: .08),
++                blurRadius: 26,
++                offset: const Offset(0, 10),
++              ),
++            ],
++          ),
++          padding: const EdgeInsets.all(20),
++          child: compact
++              ? Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [title, const SizedBox(height: 16), search],
++                )
++              : Row(
++                  children: [
++                    Expanded(child: title),
++                    const SizedBox(width: 32),
++                    SizedBox(
++                      width: (constraints.maxWidth * .45).clamp(320.0, 560.0),
++                      child: search,
++                    ),
++                  ],
++                ),
+         );
+       },
+     );
+diff --git b/lib/pages/music_hub_page.dart b/lib/pages/music_hub_page.dart
+new file mode 100644
+index 0000000..85aa2a4
+--- /dev/null
++++ b/lib/pages/music_hub_page.dart
+@@ -0,0 +1,2294 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++
++import '../common/widgets/logged_network_image.dart';
++import '../models/music_models.dart';
++import '../models/xmly_models.dart';
++import '../services/app_log.dart';
++import '../services/app_runtime.dart';
++
++enum _MusicFilter { all, bilibili, netease, qq }
++
++extension on _MusicFilter {
++  String get label => switch (this) {
++    _MusicFilter.all => '全部',
++    _MusicFilter.bilibili => 'B 站',
++    _MusicFilter.netease => '网易云',
++    _MusicFilter.qq => 'QQ 音乐',
++  };
++
++  MusicSource? get source => switch (this) {
++    _MusicFilter.all => null,
++    _MusicFilter.bilibili => MusicSource.bilibili,
++    _MusicFilter.netease => MusicSource.netease,
++    _MusicFilter.qq => MusicSource.qq,
++  };
++}
++
++class _SourceStyle {
++  const _SourceStyle(this.label, this.icon, this.color);
++
++  final String label;
++  final IconData icon;
++  final Color color;
++}
++
++const _styles = {
++  MusicSource.bilibili: _SourceStyle(
++    'B 站',
++    Icons.smart_display_outlined,
++    Color(0xFFFB7299),
++  ),
++  MusicSource.netease: _SourceStyle(
++    '网易云',
++    Icons.library_music_outlined,
++    Color(0xFFE5484D),
++  ),
++  MusicSource.qq: _SourceStyle(
++    'QQ 音乐',
++    Icons.graphic_eq_rounded,
++    Color(0xFF23B779),
++  ),
++};
++
++class _BiliState {
++  List<BiliSearchResult> items = const [];
++  String? error;
++  bool loading = false;
++  bool loadingMore = false;
++  bool hasMore = false;
++  int page = 1;
++}
++
++class _TrackState {
++  List<Track> tracks = const [];
++  String? error;
++  bool loading = false;
++}
++
++class _BiliSelection {
++  const _BiliSelection(this.video, this.index);
++
++  final BiliVideo video;
++  final int index;
++}
++
++class MusicHubPage extends StatefulWidget {
++  const MusicHubPage({required this.runtime, super.key});
++
++  final AppRuntime runtime;
++
++  @override
++  State<MusicHubPage> createState() => _MusicHubPageState();
++}
++
++class _MusicHubPageState extends State<MusicHubPage> {
++  final _search = TextEditingController();
++  final _focus = FocusNode();
++  Timer? _debounce;
++  String _query = '';
++  _MusicFilter _filter = _MusicFilter.all;
++  int _generation = 0;
++  bool _searching = false;
++  bool _popularLoading = true;
++  String? _popularError;
++  List<BiliSearchResult> _popular = const [];
++  _BiliState _bili = _BiliState();
++  _TrackState _netease = _TrackState();
++  _TrackState _qq = _TrackState();
++
++  @override
++  void initState() {
++    super.initState();
++    _loadPopular();
++  }
++
++  @override
++  void dispose() {
++    _generation++;
++    _debounce?.cancel();
++    _search.dispose();
++    _focus.dispose();
++    super.dispose();
++  }
++
++  Future<void> _loadPopular() async {
++    setState(() {
++      _popularLoading = true;
++      _popularError = null;
++    });
++    try {
++      final items = await widget.runtime.musicSources.popularBilibili();
++      if (!mounted) return;
++      setState(() {
++        _popular = items;
++        _popularLoading = false;
++      });
++    } on MusicSourceException catch (error) {
++      if (!mounted) return;
++      setState(() {
++        _popularError = error.message;
++        _popularLoading = false;
++      });
++    } catch (error, stack) {
++      AppLog.instance.write(
++        AppLogLevel.warning,
++        'music',
++        'Popular feed failed',
++        error: error,
++        stackTrace: stack,
++      );
++      if (!mounted) return;
++      setState(() {
++        _popularError = '热门内容加载失败，请稍后重试';
++        _popularLoading = false;
++      });
++    }
++  }
++
++  void _onQueryChanged(String value) {
++    final query = value.trim();
++    _debounce?.cancel();
++    if (query.isEmpty) {
++      _generation++;
++      setState(() {
++        _query = '';
++        _searching = false;
++        _bili = _BiliState();
++        _netease = _TrackState();
++        _qq = _TrackState();
++      });
++      return;
++    }
++    setState(() {});
++    _debounce = Timer(const Duration(milliseconds: 480), () {
++      if (mounted) _runSearch();
++    });
++  }
++
++  void _submitSearch([String? value]) {
++    if (value != null) _search.text = value;
++    _debounce?.cancel();
++    _focus.unfocus();
++    _runSearch();
++  }
++
++  void _selectFilter(_MusicFilter filter) {
++    if (_filter == filter) return;
++    setState(() {
++      _filter = filter;
++    });
++    if (_query.isNotEmpty) _runSearch();
++  }
++
++  Future<void> _runSearch() async {
++    final query = _search.text.trim();
++    final generation = ++_generation;
++    if (query.isEmpty) {
++      setState(() {
++        _query = '';
++        _searching = false;
++      });
++      return;
++    }
++    final filter = _filter;
++    setState(() {
++      _query = query;
++      _searching = true;
++      if (filter == _MusicFilter.all || filter == _MusicFilter.bilibili) {
++        _bili = _BiliState()..loading = true;
++      }
++      if (filter == _MusicFilter.all || filter == _MusicFilter.netease) {
++        _netease = _TrackState()..loading = true;
++      }
++      if (filter == _MusicFilter.all || filter == _MusicFilter.qq) {
++        _qq = _TrackState()..loading = true;
++      }
++    });
++
++    final biliFuture =
++        filter == _MusicFilter.all || filter == _MusicFilter.bilibili
++        ? _fetchBili(query, 1, generation)
++        : null;
++    final neteaseFuture =
++        filter == _MusicFilter.all || filter == _MusicFilter.netease
++        ? _fetchTracks(MusicSource.netease, query, 1, generation)
++        : null;
++    final qqFuture = filter == _MusicFilter.all || filter == _MusicFilter.qq
++        ? _fetchTracks(MusicSource.qq, query, 1, generation)
++        : null;
++    await Future.wait<void>([
++      if (biliFuture != null) biliFuture,
++      if (neteaseFuture != null) neteaseFuture,
++      if (qqFuture != null) qqFuture,
++    ]);
++    if (!mounted || generation != _generation) return;
++    setState(() {
++      _searching = false;
++    });
++  }
++
++  Future<void> _fetchBili(String query, int page, int generation) async {
++    try {
++      final result = await widget.runtime.musicSources.searchBilibili(
++        query,
++        page: page,
++      );
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        _bili = _BiliState()
++          ..items = result.items
++          ..hasMore = result.hasMore
++          ..page = page;
++      });
++    } on MusicSourceException catch (error) {
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        _bili = _BiliState()..error = error.message;
++      });
++    } catch (error, stack) {
++      AppLog.instance.write(
++        AppLogLevel.warning,
++        'music',
++        'Bilibili search failed',
++        error: error,
++        stackTrace: stack,
++      );
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        _bili = _BiliState()..error = 'B 站搜索失败，请稍后重试';
++      });
++    }
++  }
++
++  Future<void> _fetchTracks(
++    MusicSource source,
++    String query,
++    int page,
++    int generation,
++  ) async {
++    try {
++      final tracks = source == MusicSource.netease
++          ? await widget.runtime.musicSources.searchNetease(query, page: page)
++          : await widget.runtime.musicSources.searchQQ(query, page: page);
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        final state = _TrackState()..tracks = tracks;
++        if (source == MusicSource.netease) {
++          _netease = state;
++        } else {
++          _qq = state;
++        }
++      });
++    } on MusicSourceException catch (error) {
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        final state = _TrackState()..error = error.message;
++        if (source == MusicSource.netease) {
++          _netease = state;
++        } else {
++          _qq = state;
++        }
++      });
++    } catch (error, stack) {
++      AppLog.instance.write(
++        AppLogLevel.warning,
++        'music',
++        'Music search failed',
++        error: error,
++        stackTrace: stack,
++      );
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        final state = _TrackState()..error = '搜索失败，请稍后重试';
++        if (source == MusicSource.netease) {
++          _netease = state;
++        } else {
++          _qq = state;
++        }
++      });
++    }
++  }
++
++  Future<void> _loadMoreBili() async {
++    if (_bili.loadingMore || !_bili.hasMore || _bili.loading) return;
++    final generation = _generation;
++    final query = _query;
++    final page = _bili.page + 1;
++    setState(() {
++      _bili.loadingMore = true;
++    });
++    try {
++      final result = await widget.runtime.musicSources.searchBilibili(
++        query,
++        page: page,
++      );
++      if (!mounted || generation != _generation) return;
++      final known = _bili.items.map((item) => item.bvid).toSet();
++      setState(() {
++        _bili
++          ..items = [
++            ..._bili.items,
++            ...result.items.where((item) => known.add(item.bvid)),
++          ]
++          ..hasMore = result.hasMore
++          ..page = page
++          ..loadingMore = false;
++      });
++    } on MusicSourceException catch (error) {
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        _bili.loadingMore = false;
++      });
++      _showMessage(error.message);
++    } catch (_) {
++      if (!mounted || generation != _generation) return;
++      setState(() {
++        _bili.loadingMore = false;
++      });
++      _showMessage('加载失败，请稍后重试');
++    }
++  }
++
++  void _showMessage(String message) {
++    if (!mounted) return;
++    ScaffoldMessenger.of(context)
++        .showSnackBar(SnackBar(content: Text(message)));
++  }
++
++  Future<void> _playTracks(List<Track> tracks, int index) async {
++    if (index < 0 || index >= tracks.length) return;
++    try {
++      await widget.runtime.musicLibrary.markPlayed(tracks[index]);
++      await widget.runtime.player.playExternalQueue(tracks, index);
++    } on MusicSourceException catch (error) {
++      _showMessage(error.message);
++    } on XmlyException catch (error) {
++      _showMessage(error.message);
++    } catch (error, stack) {
++      AppLog.instance.write(
++        AppLogLevel.warning,
++        'music',
++        'Starting music playback failed',
++        error: error,
++        stackTrace: stack,
++      );
++      _showMessage('播放失败，请稍后重试');
++    }
++  }
++
++  Future<void> _playBiliDirect(BiliSearchResult item) async {
++    _showMessage('正在准备播放…');
++    try {
++      final video = await widget.runtime.musicSources.loadBiliVideo(item.bvid);
++      final tracks = widget.runtime.musicSources.tracksFromBiliVideo(video);
++      if (!mounted) return;
++      ScaffoldMessenger.of(context).hideCurrentSnackBar();
++      await _playTracks(tracks, 0);
++    } on MusicSourceException catch (error) {
++      _showMessage(error.message);
++    }
++  }
++
++  Future<void> _openBili(BiliSearchResult item) async {
++    final selection = await showModalBottomSheet<_BiliSelection>(
++      context: context,
++      isScrollControlled: true,
++      useSafeArea: true,
++      backgroundColor: Colors.transparent,
++      constraints: const BoxConstraints(maxWidth: 760),
++      builder: (_) => _BiliVideoSheet(runtime: widget.runtime, item: item),
++    );
++    if (selection == null || !mounted) return;
++    final tracks = widget.runtime.musicSources.tracksFromBiliVideo(
++      selection.video,
++    );
++    await _playTracks(tracks, selection.index);
++  }
++
++  void _toggleFavorite(Track track) {
++    unawaited(widget.runtime.musicLibrary.toggleFavorite(track));
++  }
++
++  Future<void> _clearRecent() async {
++    await widget.runtime.musicLibrary.clearRecent();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return ListenableBuilder(
++      listenable: Listenable.merge([
++        widget.runtime,
++        widget.runtime.musicLibrary,
++      ]),
++      builder: (context, _) {
++        return LayoutBuilder(
++          builder: (context, constraints) {
++            final wide = constraints.maxWidth >= 1040;
++            final horizontal = wide ? 28.0 : 14.0;
++            final main = _mainSections(context);
++            final sidebar = _sidebarSections(context);
++            if (wide) {
++              return Row(
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  Expanded(
++                    child: ListView(
++                      padding: EdgeInsets.fromLTRB(
++                        horizontal,
++                        20,
++                        horizontal,
++                        28,
++                      ),
++                      children: main,
++                    ),
++                  ),
++                  SizedBox(
++                    width: 336,
++                    child: DecoratedBox(
++                      decoration: BoxDecoration(
++                        color: Theme.of(context).colorScheme.surfaceContainerLow
++                            .withValues(alpha: .7),
++                        border: Border(
++                          left: BorderSide(
++                            color: Theme.of(context).colorScheme.outlineVariant
++                                .withValues(alpha: .6),
++                          ),
++                        ),
++                      ),
++                      child: ListView(
++                        padding: const EdgeInsets.fromLTRB(20, 24, 20, 28),
++                        children: sidebar,
++                      ),
++                    ),
++                  ),
++                ],
++              );
++            }
++            return ListView(
++              padding: EdgeInsets.fromLTRB(horizontal, 14, horizontal, 28),
++              children: [...main, const SizedBox(height: 8), ...sidebar],
++            );
++          },
++        );
++      },
++    );
++  }
++
++  List<Widget> _mainSections(BuildContext context) {
++    return [
++      _hero(context),
++      const SizedBox(height: 22),
++      if (_query.isEmpty) ...[
++        _popularSection(context),
++      ] else ...[
++        _searchHeader(context),
++        const SizedBox(height: 12),
++        ..._searchSections(context),
++      ],
++    ];
++  }
++
++  Widget _hero(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    final current = widget.runtime.player.current;
++    return Container(
++      decoration: BoxDecoration(
++        borderRadius: BorderRadius.circular(28),
++        gradient: LinearGradient(
++          begin: Alignment.topLeft,
++          end: Alignment.bottomRight,
++          colors: [
++            colors.primaryContainer.withValues(alpha: .92),
++            colors.surfaceContainerLow,
++            colors.tertiaryContainer.withValues(alpha: .55),
++          ],
++        ),
++        border: Border.all(color: colors.outlineVariant.withValues(alpha: .55)),
++        boxShadow: [
++          BoxShadow(
++            color: colors.shadow.withValues(alpha: .08),
++            blurRadius: 28,
++            offset: const Offset(0, 12),
++          ),
++        ],
++      ),
++      padding: const EdgeInsets.all(24),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Row(
++            children: [
++              Container(
++                width: 46,
++                height: 46,
++                decoration: BoxDecoration(
++                  color: colors.primary.withValues(alpha: .14),
++                  borderRadius: BorderRadius.circular(16),
++                ),
++                child: Icon(
++                  Icons.headphones_rounded,
++                  color: colors.primary,
++                  size: 26,
++                ),
++              ),
++              const SizedBox(width: 12),
++              Expanded(
++                child: Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    Text(
++                      '一个播放器，听遍喜欢的声音',
++                      style: theme.textTheme.titleLarge?.copyWith(
++                        fontWeight: FontWeight.w700,
++                      ),
++                    ),
++                    const SizedBox(height: 2),
++                    Text(
++                      'B 站 · 网易云 · QQ 音乐',
++                      style: theme.textTheme.bodySmall?.copyWith(
++                        color: colors.onSurfaceVariant,
++                      ),
++                    ),
++                  ],
++                ),
++              ),
++              if (current?.isExternal == true)
++                Container(
++                  padding: const EdgeInsets.symmetric(
++                    horizontal: 10,
++                    vertical: 6,
++                  ),
++                  decoration: BoxDecoration(
++                    color: colors.surface.withValues(alpha: .7),
++                    borderRadius: BorderRadius.circular(99),
++                    border: Border.all(
++                      color: colors.outlineVariant.withValues(alpha: .6),
++                    ),
++                  ),
++                  child: Row(
++                    mainAxisSize: MainAxisSize.min,
++                    children: [
++                      Icon(
++                        Icons.graphic_eq_rounded,
++                        size: 14,
++                        color: colors.primary,
++                      ),
++                      const SizedBox(width: 5),
++                      Text('正在播放', style: theme.textTheme.labelSmall),
++                    ],
++                  ),
++                ),
++            ],
++          ),
++          const SizedBox(height: 20),
++          Row(
++            children: [
++              Expanded(
++                child: TextField(
++                  controller: _search,
++                  focusNode: _focus,
++                  textInputAction: TextInputAction.search,
++                  onChanged: _onQueryChanged,
++                  onSubmitted: _submitSearch,
++                  decoration: InputDecoration(
++                    hintText: '搜索歌曲、视频和播客',
++                    prefixIcon: const Icon(Icons.search_rounded),
++                    suffixIcon: _search.text.isEmpty
++                        ? null
++                        : IconButton(
++                            tooltip: '清空',
++                            onPressed: () {
++                              _search.clear();
++                              _onQueryChanged('');
++                            },
++                            icon: const Icon(Icons.close_rounded),
++                          ),
++                    fillColor: colors.surface.withValues(alpha: .84),
++                    contentPadding: const EdgeInsets.symmetric(
++                      horizontal: 18,
++                      vertical: 16,
++                    ),
++                  ),
++                ),
++              ),
++              const SizedBox(width: 10),
++              FilledButton(
++                onPressed: _searching ? null : _submitSearch,
++                style: FilledButton.styleFrom(
++                  minimumSize: const Size(76, 54),
++                  shape: RoundedRectangleBorder(
++                    borderRadius: BorderRadius.circular(16),
++                  ),
++                ),
++                child: _searching
++                    ? const SizedBox.square(
++                        dimension: 18,
++                        child: CircularProgressIndicator(strokeWidth: 2),
++                      )
++                    : const Text('搜索'),
++              ),
++            ],
++          ),
++          const SizedBox(height: 14),
++          Wrap(
++            spacing: 8,
++            runSpacing: 8,
++            children: [
++              for (final filter in _MusicFilter.values)
++                ChoiceChip(
++                  label: Text(filter.label),
++                  selected: _filter == filter,
++                  showCheckmark: false,
++                  avatar: filter.source == null
++                      ? const Icon(Icons.auto_awesome_rounded, size: 16)
++                      : Icon(
++                          _styles[filter.source]!.icon,
++                          size: 16,
++                          color: _styles[filter.source]!.color,
++                        ),
++                  onSelected: (_) => _selectFilter(filter),
++                ),
++            ],
++          ),
++          if (_query.isEmpty) ...[
++            const SizedBox(height: 12),
++            Wrap(
++              spacing: 8,
++              runSpacing: 8,
++              children: [
++                for (final word in const ['音乐', '播客', '白噪音', '学习', '助眠'])
++                  ActionChip(
++                    label: Text(word),
++                    onPressed: () => _submitSearch(word),
++                    visualDensity: VisualDensity.compact,
++                  ),
++              ],
++            ),
++          ],
++        ],
++      ),
++    );
++  }
++
++  Widget _popularSection(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        _SectionTitle(
++          title: 'B 站热门',
++          subtitle: '正在流行的视频和播客',
++          trailing: IconButton(
++            tooltip: '换一批',
++            onPressed: _popularLoading ? null : _loadPopular,
++            icon: const Icon(Icons.refresh_rounded),
++          ),
++        ),
++        const SizedBox(height: 10),
++        if (_popularLoading)
++          SizedBox(
++            height: 210,
++            child: Center(
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                children: [
++                  const CircularProgressIndicator(),
++                  const SizedBox(height: 12),
++                  Text('正在加载热门内容', style: theme.textTheme.bodySmall),
++                ],
++              ),
++            ),
++          )
++        else if (_popularError != null)
++          _ErrorPanel(message: _popularError!, onRetry: _loadPopular)
++        else if (_popular.isEmpty)
++          const _EmptyPanel(message: '暂时没有热门内容')
++        else
++          SizedBox(
++            height: 230,
++            child: ListView.separated(
++              scrollDirection: Axis.horizontal,
++              padding: const EdgeInsets.only(bottom: 4),
++              itemCount: _popular.length,
++              separatorBuilder: (_, _) => const SizedBox(width: 12),
++              itemBuilder: (context, index) {
++                final item = _popular[index];
++                return SizedBox(
++                  width: 218,
++                  child: _BiliPopularCard(
++                    item: item,
++                    onTap: () => _openBili(item),
++                    onPlay: () => _playBiliDirect(item),
++                  ),
++                );
++              },
++            ),
++          ),
++        if (_popular.isNotEmpty) ...[
++          const SizedBox(height: 8),
++          Row(
++            children: [
++              Icon(
++                Icons.info_outline_rounded,
++                size: 14,
++                color: colors.onSurfaceVariant,
++              ),
++              const SizedBox(width: 6),
++              Expanded(
++                child: Text(
++                  '点击卡片查看分P，点击播放按钮直接收听',
++                  style: theme.textTheme.bodySmall?.copyWith(
++                    color: colors.onSurfaceVariant,
++                  ),
++                ),
++              ),
++            ],
++          ),
++        ],
++      ],
++    );
++  }
++
++  Widget _searchHeader(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    final total =
++        _bili.items.length + _netease.tracks.length + _qq.tracks.length;
++    return Row(
++      children: [
++        Expanded(
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Text(
++                '“$_query”的搜索结果',
++                maxLines: 2,
++                overflow: TextOverflow.ellipsis,
++                style: theme.textTheme.titleLarge?.copyWith(
++                  fontWeight: FontWeight.w700,
++                ),
++              ),
++              const SizedBox(height: 2),
++              Text(
++                _searching ? '正在搜索多个音乐来源…' : '找到 $total 个结果',
++                style: theme.textTheme.bodySmall?.copyWith(
++                  color: colors.onSurfaceVariant,
++                ),
++              ),
++            ],
++          ),
++        ),
++        IconButton(
++          tooltip: '刷新搜索',
++          onPressed: _searching ? null : _runSearch,
++          icon: const Icon(Icons.refresh_rounded),
++        ),
++      ],
++    );
++  }
++
++  List<Widget> _searchSections(BuildContext context) {
++    final showBili =
++        _filter == _MusicFilter.all || _filter == _MusicFilter.bilibili;
++    final showNetease =
++        _filter == _MusicFilter.all || _filter == _MusicFilter.netease;
++    final showQQ = _filter == _MusicFilter.all || _filter == _MusicFilter.qq;
++    return [
++      if (showBili) ...[
++        _TrackSourceHeader(
++          source: MusicSource.bilibili,
++          count: _bili.items.length,
++          loading: _bili.loading,
++        ),
++        const SizedBox(height: 8),
++        if (_bili.loading)
++          const _LoadingPanel(label: '正在搜索 B 站')
++        else if (_bili.error != null)
++          _ErrorPanel(message: _bili.error!, onRetry: _runSearch)
++        else if (_bili.items.isEmpty)
++          const _EmptyPanel(message: 'B 站没有找到相关视频')
++        else
++          LayoutBuilder(
++            builder: (context, constraints) {
++              final columns = constraints.maxWidth >= 760 ? 2 : 1;
++              final width =
++                  (constraints.maxWidth - (columns - 1) * 12) / columns;
++              return Wrap(
++                spacing: 12,
++                runSpacing: 12,
++                children: [
++                  for (final item in _bili.items)
++                    SizedBox(
++                      width: width,
++                      child: _BiliResultCard(
++                        item: item,
++                        onTap: () => _openBili(item),
++                        onPlay: () => _playBiliDirect(item),
++                      ),
++                    ),
++                ],
++              );
++            },
++          ),
++        if (_bili.hasMore && !_bili.loading) ...[
++          const SizedBox(height: 10),
++          Center(
++            child: OutlinedButton.icon(
++              onPressed: _bili.loadingMore ? null : _loadMoreBili,
++              icon: _bili.loadingMore
++                  ? const SizedBox.square(
++                      dimension: 16,
++                      child: CircularProgressIndicator(strokeWidth: 2),
++                    )
++                  : const Icon(Icons.expand_more_rounded),
++              label: Text(_bili.loadingMore ? '加载中' : '加载更多'),
++            ),
++          ),
++        ],
++        if (showNetease || showQQ) const SizedBox(height: 22),
++      ],
++      if (showNetease) ...[
++        _TrackSourceSection(
++          source: MusicSource.netease,
++          state: _netease,
++          favorite: (track) => widget.runtime.musicLibrary.isFavorite(track.id),
++          onToggleFavorite: _toggleFavorite,
++          onPlay: (index) => _playTracks(_netease.tracks, index),
++          onRetry: _runSearch,
++        ),
++        if (showQQ) const SizedBox(height: 22),
++      ],
++      if (showQQ)
++        _TrackSourceSection(
++          source: MusicSource.qq,
++          state: _qq,
++          favorite: (track) => widget.runtime.musicLibrary.isFavorite(track.id),
++          onToggleFavorite: _toggleFavorite,
++          onPlay: (index) => _playTracks(_qq.tracks, index),
++          onRetry: _runSearch,
++        ),
++    ];
++  }
++
++  List<Widget> _sidebarSections(BuildContext context) {
++    final library = widget.runtime.musicLibrary;
++    return [
++      _LibrarySection(
++        title: '我的收藏',
++        icon: Icons.favorite_rounded,
++        emptyText: '在歌曲旁点一下爱心，就能在这里找到',
++        tracks: library.favorites,
++        favorite: (_) => true,
++        onToggleFavorite: _toggleFavorite,
++        onPlay: (index) => _playTracks(library.favorites, index),
++        onMore: library.favorites.length > 5
++            ? () => _showTrackList(
++                context,
++                title: '我的收藏',
++                tracks: library.favorites,
++                onPlay: (index) => _playTracks(library.favorites, index),
++              )
++            : null,
++      ),
++      const SizedBox(height: 22),
++      _LibrarySection(
++        title: '最近播放',
++        icon: Icons.history_rounded,
++        emptyText: '听过的音乐和视频会出现在这里',
++        tracks: library.recent,
++        favorite: (track) => library.isFavorite(track.id),
++        onToggleFavorite: _toggleFavorite,
++        onPlay: (index) => _playTracks(library.recent, index),
++        onMore: library.recent.isEmpty ? null : _clearRecent,
++        moreTooltip: '清空最近播放',
++        moreIcon: Icons.delete_sweep_outlined,
++      ),
++      const SizedBox(height: 22),
++      _SourceInfoCard(),
++    ];
++  }
++
++  Future<void> _showTrackList(
++    BuildContext context, {
++    required String title,
++    required List<Track> tracks,
++    required void Function(int index) onPlay,
++  }) async {
++    await showModalBottomSheet<void>(
++      context: context,
++      isScrollControlled: true,
++      useSafeArea: true,
++      constraints: const BoxConstraints(maxWidth: 640),
++      builder: (context) {
++        final library = widget.runtime.musicLibrary;
++        return DraggableScrollableSheet(
++          expand: false,
++          initialChildSize: .8,
++          minChildSize: .45,
++          maxChildSize: .94,
++          builder: (context, controller) {
++            return Column(
++              children: [
++                Padding(
++                  padding: const EdgeInsets.fromLTRB(20, 14, 10, 8),
++                  child: Row(
++                    children: [
++                      Expanded(
++                        child: Text(
++                          title,
++                          style: Theme.of(context).textTheme.titleLarge
++                              ?.copyWith(fontWeight: FontWeight.w700),
++                        ),
++                      ),
++                      IconButton(
++                        tooltip: '关闭',
++                        onPressed: () => Navigator.of(context).pop(),
++                        icon: const Icon(Icons.close_rounded),
++                      ),
++                    ],
++                  ),
++                ),
++                Expanded(
++                  child: ListView.separated(
++                    controller: controller,
++                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
++                    itemCount: tracks.length,
++                    separatorBuilder: (_, _) => const Divider(height: 1),
++                    itemBuilder: (context, index) {
++                      final track = tracks[index];
++                      return _TrackTile(
++                        track: track,
++                        index: index,
++                        favorite: library.isFavorite(track.id),
++                        onPlay: () {
++                          Navigator.of(context).pop();
++                          onPlay(index);
++                        },
++                        onToggleFavorite: () => _toggleFavorite(track),
++                      );
++                    },
++                  ),
++                ),
++              ],
++            );
++          },
++        );
++      },
++    );
++  }
++}
++
++class _SectionTitle extends StatelessWidget {
++  const _SectionTitle({required this.title, this.subtitle, this.trailing});
++
++  final String title;
++  final String? subtitle;
++  final Widget? trailing;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    return Row(
++      crossAxisAlignment: CrossAxisAlignment.center,
++      children: [
++        Expanded(
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Text(
++                title,
++                style: theme.textTheme.titleMedium?.copyWith(
++                  fontWeight: FontWeight.w700,
++                ),
++              ),
++              if (subtitle != null)
++                Text(
++                  subtitle!,
++                  style: theme.textTheme.bodySmall?.copyWith(
++                    color: theme.colorScheme.onSurfaceVariant,
++                  ),
++                ),
++            ],
++          ),
++        ),
++        if (trailing != null) trailing!,
++      ],
++    );
++  }
++}
++
++class _MusicCover extends StatelessWidget {
++  const _MusicCover({
++    required this.uri,
++    required this.width,
++    required this.height,
++    this.source,
++    this.radius = 12,
++  });
++
++  final Uri? uri;
++  final double width, height, radius;
++  final String? source;
++
++  @override
++  Widget build(BuildContext context) {
++    final colors = Theme.of(context).colorScheme;
++    final placeholder = Container(
++      width: width,
++      height: height,
++      decoration: BoxDecoration(
++        gradient: LinearGradient(
++          begin: Alignment.topLeft,
++          end: Alignment.bottomRight,
++          colors: [colors.primaryContainer, colors.tertiaryContainer],
++        ),
++      ),
++      child: Icon(
++        Icons.music_note_rounded,
++        color: colors.onPrimaryContainer.withValues(alpha: .7),
++      ),
++    );
++    final value = uri;
++    return ClipRRect(
++      borderRadius: BorderRadius.circular(radius),
++      child: SizedBox(
++        width: width,
++        height: height,
++        child: value == null
++            ? placeholder
++            : Image(
++                image: LoggedNetworkImage(
++                  value.toString(),
++                  headers: source == 'bilibili'
++                      ? const {'Referer': 'https://www.bilibili.com/'}
++                      : null,
++                ),
++                fit: BoxFit.cover,
++                errorBuilder: (_, _, _) => placeholder,
++              ),
++      ),
++    );
++  }
++}
++
++class _SourceBadge extends StatelessWidget {
++  const _SourceBadge({required this.source, this.compact = false});
++
++  final MusicSource source;
++  final bool compact;
++
++  @override
++  Widget build(BuildContext context) {
++    final style = _styles[source]!;
++    return Container(
++      padding: EdgeInsets.symmetric(
++        horizontal: compact ? 7 : 9,
++        vertical: compact ? 3 : 4,
++      ),
++      decoration: BoxDecoration(
++        color: style.color.withValues(alpha: .12),
++        borderRadius: BorderRadius.circular(99),
++      ),
++      child: Row(
++        mainAxisSize: MainAxisSize.min,
++        children: [
++          Icon(style.icon, size: compact ? 12 : 14, color: style.color),
++          const SizedBox(width: 4),
++          Text(
++            style.label,
++            style: Theme.of(context).textTheme.labelSmall
++                ?.copyWith(color: style.color, fontWeight: FontWeight.w700),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++class _TrackSourceHeader extends StatelessWidget {
++  const _TrackSourceHeader({
++    required this.source,
++    required this.count,
++    this.loading = false,
++  });
++
++  final MusicSource source;
++  final int count;
++  final bool loading;
++
++  @override
++  Widget build(BuildContext context) {
++    final style = _styles[source]!;
++    final theme = Theme.of(context);
++    return Row(
++      children: [
++        Container(
++          width: 32,
++          height: 32,
++          decoration: BoxDecoration(
++            color: style.color.withValues(alpha: .12),
++            borderRadius: BorderRadius.circular(10),
++          ),
++          child: Icon(style.icon, size: 18, color: style.color),
++        ),
++        const SizedBox(width: 10),
++        Text(
++          style.label,
++          style: theme.textTheme.titleMedium?.copyWith(
++            fontWeight: FontWeight.w700,
++          ),
++        ),
++        const SizedBox(width: 8),
++        if (loading)
++          const SizedBox.square(
++            dimension: 14,
++            child: CircularProgressIndicator(strokeWidth: 2),
++          )
++        else
++          Text(
++            '$count 首',
++            style: theme.textTheme.bodySmall?.copyWith(
++              color: theme.colorScheme.onSurfaceVariant,
++            ),
++          ),
++      ],
++    );
++  }
++}
++
++class _TrackSourceSection extends StatelessWidget {
++  const _TrackSourceSection({
++    required this.source,
++    required this.state,
++    required this.favorite,
++    required this.onToggleFavorite,
++    required this.onPlay,
++    required this.onRetry,
++  });
++
++  final MusicSource source;
++  final _TrackState state;
++  final bool Function(Track track) favorite;
++  final void Function(Track track) onToggleFavorite;
++  final void Function(int index) onPlay;
++  final VoidCallback onRetry;
++
++  @override
++  Widget build(BuildContext context) {
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        _TrackSourceHeader(
++          source: source,
++          count: state.tracks.length,
++          loading: state.loading,
++        ),
++        const SizedBox(height: 8),
++        if (state.loading)
++          _LoadingPanel(label: '正在搜索${_styles[source]!.label}')
++        else if (state.error != null)
++          _ErrorPanel(message: state.error!, onRetry: onRetry)
++        else if (state.tracks.isEmpty)
++          _EmptyPanel(message: '${_styles[source]!.label}没有找到相关歌曲')
++        else
++          Container(
++            decoration: BoxDecoration(
++              color: Theme.of(context).colorScheme.surfaceContainerLow,
++              borderRadius: BorderRadius.circular(18),
++              border: Border.all(
++                color: Theme.of(context).colorScheme.outlineVariant
++                    .withValues(alpha: .55),
++              ),
++            ),
++            child: Column(
++              children: [
++                for (var index = 0; index < state.tracks.length; index++) ...[
++                  _TrackTile(
++                    track: state.tracks[index],
++                    index: index,
++                    favorite: favorite(state.tracks[index]),
++                    onPlay: () => onPlay(index),
++                    onToggleFavorite: () =>
++                        onToggleFavorite(state.tracks[index]),
++                  ),
++                  if (index != state.tracks.length - 1)
++                    Divider(
++                      height: 1,
++                      indent: 72,
++                      color: Theme.of(context).colorScheme.outlineVariant
++                          .withValues(alpha: .45),
++                    ),
++                ],
++              ],
++            ),
++          ),
++      ],
++    );
++  }
++}
++
++class _TrackTile extends StatelessWidget {
++  const _TrackTile({
++    required this.track,
++    required this.index,
++    required this.favorite,
++    required this.onPlay,
++    required this.onToggleFavorite,
++  });
++
++  final Track track;
++  final int index;
++  final bool favorite;
++  final VoidCallback onPlay;
++  final VoidCallback onToggleFavorite;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    final source = MusicSourceKey.tryParse(track.source);
++    final restricted = track.source == 'qq' && track.raw['payplay'] == 1;
++    return InkWell(
++      borderRadius: BorderRadius.circular(14),
++      onTap: onPlay,
++      child: Padding(
++        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
++        child: Row(
++          children: [
++            Stack(
++              children: [
++                _MusicCover(
++                  uri: track.coverUrl,
++                  width: 48,
++                  height: 48,
++                  source: track.source,
++                  radius: 10,
++                ),
++                Positioned.fill(
++                  child: DecoratedBox(
++                    decoration: BoxDecoration(
++                      color: Colors.black.withValues(alpha: .18),
++                      borderRadius: BorderRadius.circular(10),
++                    ),
++                    child: const Icon(
++                      Icons.play_arrow_rounded,
++                      color: Colors.white,
++                      size: 24,
++                    ),
++                  ),
++                ),
++              ],
++            ),
++            const SizedBox(width: 12),
++            Expanded(
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    track.title.isEmpty ? '未命名音频' : track.title,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: theme.textTheme.titleSmall?.copyWith(
++                      fontWeight: FontWeight.w600,
++                    ),
++                  ),
++                  const SizedBox(height: 3),
++                  Row(
++                    children: [
++                      if (source != null) ...[
++                        _SourceBadge(source: source, compact: true),
++                        const SizedBox(width: 6),
++                      ],
++                      if (restricted) ...[
++                        Tooltip(
++                          message: '可能需要会员',
++                          child: Icon(
++                            Icons.lock_outline_rounded,
++                            size: 13,
++                            color: colors.onSurfaceVariant,
++                          ),
++                        ),
++                        const SizedBox(width: 4),
++                      ],
++                      Expanded(
++                        child: Text(
++                          [track.artist, track.album]
++                              .where((value) => value.trim().isNotEmpty)
++                              .join(' · '),
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: theme.textTheme.bodySmall?.copyWith(
++                            color: colors.onSurfaceVariant,
++                          ),
++                        ),
++                      ),
++                    ],
++                  ),
++                ],
++              ),
++            ),
++            const SizedBox(width: 4),
++            IconButton(
++              tooltip: favorite ? '取消收藏' : '收藏',
++              onPressed: onToggleFavorite,
++              icon: Icon(
++                favorite
++                    ? Icons.favorite_rounded
++                    : Icons.favorite_border_rounded,
++                color: favorite ? colors.primary : colors.onSurfaceVariant,
++                size: 20,
++              ),
++            ),
++            Icon(
++              Icons.play_circle_outline_rounded,
++              color: colors.primary,
++              size: 22,
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++class _BiliResultCard extends StatelessWidget {
++  const _BiliResultCard({
++    required this.item,
++    required this.onTap,
++    required this.onPlay,
++  });
++
++  final BiliSearchResult item;
++  final VoidCallback onTap;
++  final VoidCallback onPlay;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return Material(
++      color: colors.surfaceContainerLow,
++      shape: RoundedRectangleBorder(
++        borderRadius: BorderRadius.circular(18),
++        side: BorderSide(color: colors.outlineVariant.withValues(alpha: .55)),
++      ),
++      clipBehavior: Clip.antiAlias,
++      child: InkWell(
++        onTap: onTap,
++        child: Padding(
++          padding: const EdgeInsets.all(10),
++          child: Row(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Stack(
++                children: [
++                  _MusicCover(
++                    uri: item.coverUrl,
++                    width: 132,
++                    height: 82,
++                    source: 'bilibili',
++                    radius: 12,
++                  ),
++                  Positioned(
++                    right: 6,
++                    bottom: 6,
++                    child: _DurationBadge(duration: item.duration),
++                  ),
++                ],
++              ),
++              const SizedBox(width: 12),
++              Expanded(
++                child: Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    Text(
++                      item.title,
++                      maxLines: 2,
++                      overflow: TextOverflow.ellipsis,
++                      style: theme.textTheme.titleSmall?.copyWith(
++                        fontWeight: FontWeight.w700,
++                        height: 1.35,
++                      ),
++                    ),
++                    const SizedBox(height: 6),
++                    Text(
++                      item.author,
++                      maxLines: 1,
++                      overflow: TextOverflow.ellipsis,
++                      style: theme.textTheme.bodySmall?.copyWith(
++                        color: colors.onSurfaceVariant,
++                      ),
++                    ),
++                    const SizedBox(height: 4),
++                    Row(
++                      children: [
++                        Icon(
++                          Icons.play_circle_outline_rounded,
++                          size: 14,
++                          color: colors.onSurfaceVariant,
++                        ),
++                        const SizedBox(width: 3),
++                        Text(
++                          _formatCount(item.playCount),
++                          style: theme.textTheme.labelSmall?.copyWith(
++                            color: colors.onSurfaceVariant,
++                          ),
++                        ),
++                        const Spacer(),
++                        IconButton(
++                          tooltip: '播放',
++                          onPressed: onPlay,
++                          visualDensity: VisualDensity.compact,
++                          icon: Icon(
++                            Icons.play_arrow_rounded,
++                            color: colors.primary,
++                          ),
++                        ),
++                      ],
++                    ),
++                  ],
++                ),
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
++
++class _BiliPopularCard extends StatelessWidget {
++  const _BiliPopularCard({
++    required this.item,
++    required this.onTap,
++    required this.onPlay,
++  });
++
++  final BiliSearchResult item;
++  final VoidCallback onTap;
++  final VoidCallback onPlay;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return Material(
++      color: colors.surfaceContainerLow,
++      shape: RoundedRectangleBorder(
++        borderRadius: BorderRadius.circular(18),
++        side: BorderSide(color: colors.outlineVariant.withValues(alpha: .55)),
++      ),
++      clipBehavior: Clip.antiAlias,
++      child: InkWell(
++        onTap: onTap,
++        child: Column(
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            Stack(
++              children: [
++                _MusicCover(
++                  uri: item.coverUrl,
++                  width: double.infinity,
++                  height: 124,
++                  source: 'bilibili',
++                  radius: 0,
++                ),
++                Positioned(
++                  left: 8,
++                  top: 8,
++                  child: Container(
++                    padding: const EdgeInsets.symmetric(
++                      horizontal: 7,
++                      vertical: 4,
++                    ),
++                    decoration: BoxDecoration(
++                      color: Colors.black.withValues(alpha: .55),
++                      borderRadius: BorderRadius.circular(99),
++                    ),
++                    child: const Row(
++                      mainAxisSize: MainAxisSize.min,
++                      children: [
++                        Icon(
++                          Icons.smart_display_rounded,
++                          size: 12,
++                          color: Colors.white,
++                        ),
++                        SizedBox(width: 4),
++                        Text(
++                          'B 站',
++                          style: TextStyle(
++                            color: Colors.white,
++                            fontSize: 11,
++                            fontWeight: FontWeight.w600,
++                          ),
++                        ),
++                      ],
++                    ),
++                  ),
++                ),
++                Positioned(
++                  right: 8,
++                  bottom: 8,
++                  child: _DurationBadge(duration: item.duration),
++                ),
++                Positioned(
++                  right: 4,
++                  top: 2,
++                  child: Material(
++                    color: Colors.black.withValues(alpha: .5),
++                    shape: const CircleBorder(),
++                    child: IconButton(
++                      tooltip: '播放',
++                      onPressed: onPlay,
++                      icon: const Icon(
++                        Icons.play_arrow_rounded,
++                        color: Colors.white,
++                      ),
++                    ),
++                  ),
++                ),
++              ],
++            ),
++            Padding(
++              padding: const EdgeInsets.fromLTRB(11, 9, 11, 10),
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    item.title,
++                    maxLines: 2,
++                    overflow: TextOverflow.ellipsis,
++                    style: theme.textTheme.titleSmall?.copyWith(
++                      fontWeight: FontWeight.w700,
++                      height: 1.3,
++                    ),
++                  ),
++                  const SizedBox(height: 4),
++                  Text(
++                    '${item.author} · ${_formatCount(item.playCount)}播放',
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: theme.textTheme.bodySmall?.copyWith(
++                      color: colors.onSurfaceVariant,
++                    ),
++                  ),
++                ],
++              ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++class _DurationBadge extends StatelessWidget {
++  const _DurationBadge({required this.duration});
++
++  final Duration duration;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
++      decoration: BoxDecoration(
++        color: Colors.black.withValues(alpha: .65),
++        borderRadius: BorderRadius.circular(6),
++      ),
++      child: Text(
++        _formatDuration(duration),
++        style: const TextStyle(
++          color: Colors.white,
++          fontSize: 10,
++          fontWeight: FontWeight.w600,
++          fontFeatures: [FontFeature.tabularFigures()],
++        ),
++      ),
++    );
++  }
++}
++
++class _LibrarySection extends StatelessWidget {
++  const _LibrarySection({
++    required this.title,
++    required this.icon,
++    required this.emptyText,
++    required this.tracks,
++    required this.favorite,
++    required this.onToggleFavorite,
++    required this.onPlay,
++    this.onMore,
++    this.moreTooltip = '查看全部',
++    this.moreIcon = Icons.chevron_right_rounded,
++  });
++
++  final String title;
++  final IconData icon;
++  final String emptyText;
++  final List<Track> tracks;
++  final bool Function(Track track) favorite;
++  final void Function(Track track) onToggleFavorite;
++  final void Function(int index) onPlay;
++  final VoidCallback? onMore;
++  final String moreTooltip;
++  final IconData moreIcon;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        Row(
++          children: [
++            Icon(icon, size: 18, color: colors.primary),
++            const SizedBox(width: 8),
++            Expanded(
++              child: Text(
++                title,
++                style: theme.textTheme.titleMedium?.copyWith(
++                  fontWeight: FontWeight.w700,
++                ),
++              ),
++            ),
++            if (onMore != null)
++              IconButton(
++                tooltip: moreTooltip,
++                onPressed: onMore,
++                visualDensity: VisualDensity.compact,
++                icon: Icon(moreIcon, size: 20),
++              ),
++          ],
++        ),
++        const SizedBox(height: 6),
++        if (tracks.isEmpty)
++          Container(
++            padding: const EdgeInsets.all(14),
++            decoration: BoxDecoration(
++              color: colors.surfaceContainerLow,
++              borderRadius: BorderRadius.circular(14),
++            ),
++            child: Text(
++              emptyText,
++              style: theme.textTheme.bodySmall?.copyWith(
++                color: colors.onSurfaceVariant,
++                height: 1.5,
++              ),
++            ),
++          )
++        else
++          Column(
++            children: [
++              for (var index = 0; index < tracks.length.clamp(0, 5); index++)
++                _CompactTrackRow(
++                  track: tracks[index],
++                  favorite: favorite(tracks[index]),
++                  onPlay: () => onPlay(index),
++                  onToggleFavorite: () => onToggleFavorite(tracks[index]),
++                ),
++            ],
++          ),
++      ],
++    );
++  }
++}
++
++class _CompactTrackRow extends StatelessWidget {
++  const _CompactTrackRow({
++    required this.track,
++    required this.favorite,
++    required this.onPlay,
++    required this.onToggleFavorite,
++  });
++
++  final Track track;
++  final bool favorite;
++  final VoidCallback onPlay;
++  final VoidCallback onToggleFavorite;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return InkWell(
++      borderRadius: BorderRadius.circular(12),
++      onTap: onPlay,
++      child: Padding(
++        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
++        child: Row(
++          children: [
++            _MusicCover(
++              uri: track.coverUrl,
++              width: 40,
++              height: 40,
++              source: track.source,
++              radius: 9,
++            ),
++            const SizedBox(width: 10),
++            Expanded(
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    track.title,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: theme.textTheme.bodyMedium?.copyWith(
++                      fontWeight: FontWeight.w600,
++                    ),
++                  ),
++                  Text(
++                    track.artist.isEmpty ? track.album : track.artist,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: theme.textTheme.bodySmall?.copyWith(
++                      color: colors.onSurfaceVariant,
++                    ),
++                  ),
++                ],
++              ),
++            ),
++            IconButton(
++              tooltip: favorite ? '取消收藏' : '收藏',
++              onPressed: onToggleFavorite,
++              visualDensity: VisualDensity.compact,
++              icon: Icon(
++                favorite
++                    ? Icons.favorite_rounded
++                    : Icons.favorite_border_rounded,
++                size: 17,
++                color: favorite ? colors.primary : colors.onSurfaceVariant,
++              ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++class _SourceInfoCard extends StatelessWidget {
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return Container(
++      padding: const EdgeInsets.all(16),
++      decoration: BoxDecoration(
++        borderRadius: BorderRadius.circular(18),
++        gradient: LinearGradient(
++          begin: Alignment.topLeft,
++          end: Alignment.bottomRight,
++          colors: [
++            colors.secondaryContainer.withValues(alpha: .8),
++            colors.surfaceContainerLow,
++          ],
++        ),
++      ),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Row(
++            children: [
++              Icon(
++                Icons.lightbulb_outline_rounded,
++                size: 18,
++                color: colors.primary,
++              ),
++              const SizedBox(width: 8),
++              Text(
++                '小提示',
++                style: theme.textTheme.titleSmall?.copyWith(
++                  fontWeight: FontWeight.w700,
++                ),
++              ),
++            ],
++          ),
++          const SizedBox(height: 8),
++          Text(
++            '收藏和最近播放会保存在本机；付费或版权受限的内容可能无法播放。',
++            style: theme.textTheme.bodySmall?.copyWith(
++              color: colors.onSurfaceVariant,
++              height: 1.55,
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++class _LoadingPanel extends StatelessWidget {
++  const _LoadingPanel({required this.label});
++
++  final String label;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      padding: const EdgeInsets.symmetric(vertical: 28),
++      decoration: BoxDecoration(
++        color: Theme.of(context).colorScheme.surfaceContainerLow,
++        borderRadius: BorderRadius.circular(18),
++      ),
++      child: Column(
++        children: [
++          const CircularProgressIndicator(),
++          const SizedBox(height: 10),
++          Text(label, style: Theme.of(context).textTheme.bodySmall),
++        ],
++      ),
++    );
++  }
++}
++
++class _ErrorPanel extends StatelessWidget {
++  const _ErrorPanel({required this.message, required this.onRetry});
++
++  final String message;
++  final VoidCallback onRetry;
++
++  @override
++  Widget build(BuildContext context) {
++    final colors = Theme.of(context).colorScheme;
++    return Container(
++      padding: const EdgeInsets.all(18),
++      decoration: BoxDecoration(
++        color: colors.errorContainer.withValues(alpha: .55),
++        borderRadius: BorderRadius.circular(18),
++      ),
++      child: Row(
++        children: [
++          Icon(Icons.cloud_off_rounded, color: colors.onErrorContainer),
++          const SizedBox(width: 12),
++          Expanded(
++            child: Text(
++              message,
++              style: Theme.of(context).textTheme.bodySmall
++                  ?.copyWith(color: colors.onErrorContainer),
++            ),
++          ),
++          TextButton(onPressed: onRetry, child: const Text('重试')),
++        ],
++      ),
++    );
++  }
++}
++
++class _EmptyPanel extends StatelessWidget {
++  const _EmptyPanel({required this.message});
++
++  final String message;
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      padding: const EdgeInsets.symmetric(vertical: 26, horizontal: 16),
++      decoration: BoxDecoration(
++        color: Theme.of(context).colorScheme.surfaceContainerLow,
++        borderRadius: BorderRadius.circular(18),
++      ),
++      child: Center(
++        child: Text(
++          message,
++          textAlign: TextAlign.center,
++          style: Theme.of(context).textTheme.bodySmall
++              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
++        ),
++      ),
++    );
++  }
++}
++
++class _BiliVideoSheet extends StatefulWidget {
++  const _BiliVideoSheet({required this.runtime, required this.item});
++
++  final AppRuntime runtime;
++  final BiliSearchResult item;
++
++  @override
++  State<_BiliVideoSheet> createState() => _BiliVideoSheetState();
++}
++
++class _BiliVideoSheetState extends State<_BiliVideoSheet> {
++  BiliVideo? _video;
++  String? _error;
++  bool _loading = true;
++
++  @override
++  void initState() {
++    super.initState();
++    _load();
++  }
++
++  Future<void> _load() async {
++    setState(() {
++      _loading = true;
++      _error = null;
++    });
++    try {
++      final video = await widget.runtime.musicSources.loadBiliVideo(
++        widget.item.bvid,
++      );
++      if (!mounted) return;
++      setState(() {
++        _video = video;
++        _loading = false;
++      });
++    } on MusicSourceException catch (error) {
++      if (!mounted) return;
++      setState(() {
++        _error = error.message;
++        _loading = false;
++      });
++    } catch (error, stack) {
++      AppLog.instance.write(
++        AppLogLevel.warning,
++        'music',
++        'Bilibili detail failed',
++        error: error,
++        stackTrace: stack,
++      );
++      if (!mounted) return;
++      setState(() {
++        _error = '视频信息加载失败，请稍后重试';
++        _loading = false;
++      });
++    }
++  }
++
++  void _select(int index) {
++    final video = _video;
++    if (video == null || index < 0 || index >= video.parts.length) return;
++    Navigator.of(context).pop(_BiliSelection(video, index));
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return DraggableScrollableSheet(
++      expand: false,
++      initialChildSize: .84,
++      minChildSize: .45,
++      maxChildSize: .95,
++      builder: (context, controller) {
++        return Material(
++          color: colors.surface,
++          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
++          clipBehavior: Clip.antiAlias,
++          child: Column(
++            children: [
++              const SizedBox(height: 10),
++              Container(
++                width: 40,
++                height: 4,
++                decoration: BoxDecoration(
++                  color: colors.outlineVariant,
++                  borderRadius: BorderRadius.circular(99),
++                ),
++              ),
++              Padding(
++                padding: const EdgeInsets.fromLTRB(20, 6, 8, 4),
++                child: Row(
++                  children: [
++                    const _SourceBadge(source: MusicSource.bilibili),
++                    const SizedBox(width: 8),
++                    Expanded(
++                      child: Text(
++                        '视频详情',
++                        style: theme.textTheme.titleMedium?.copyWith(
++                          fontWeight: FontWeight.w700,
++                        ),
++                      ),
++                    ),
++                    IconButton(
++                      tooltip: '关闭',
++                      onPressed: () => Navigator.of(context).pop(),
++                      icon: const Icon(Icons.close_rounded),
++                    ),
++                  ],
++                ),
++              ),
++              Expanded(child: _content(context, controller)),
++            ],
++          ),
++        );
++      },
++    );
++  }
++
++  Widget _content(BuildContext context, ScrollController controller) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    if (_loading) {
++      return ListView(
++        controller: controller,
++        padding: const EdgeInsets.all(20),
++        children: [
++          AspectRatio(
++            aspectRatio: 16 / 9,
++            child: Container(
++              decoration: BoxDecoration(
++                color: colors.surfaceContainerHigh,
++                borderRadius: BorderRadius.circular(18),
++              ),
++              child: const Center(child: CircularProgressIndicator()),
++            ),
++          ),
++          const SizedBox(height: 18),
++          Text('正在加载视频信息…', style: theme.textTheme.bodySmall),
++        ],
++      );
++    }
++    if (_error != null) {
++      return ListView(
++        controller: controller,
++        padding: const EdgeInsets.all(20),
++        children: [
++          const SizedBox(height: 20),
++          _ErrorPanel(message: _error!, onRetry: _load),
++        ],
++      );
++    }
++    final video = _video!;
++    return ListView(
++      controller: controller,
++      padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
++      children: [
++        ClipRRect(
++          borderRadius: BorderRadius.circular(18),
++          child: AspectRatio(
++            aspectRatio: 16 / 9,
++            child: Stack(
++              fit: StackFit.expand,
++              children: [
++                _MusicCover(
++                  uri: video.coverUrl,
++                  width: double.infinity,
++                  height: double.infinity,
++                  source: 'bilibili',
++                  radius: 0,
++                ),
++                const DecoratedBox(
++                  decoration: BoxDecoration(
++                    gradient: LinearGradient(
++                      begin: Alignment.topCenter,
++                      end: Alignment.bottomCenter,
++                      colors: [Colors.transparent, Color(0x99000000)],
++                    ),
++                  ),
++                ),
++                Center(
++                  child: FilledButton.icon(
++                    onPressed: () => _select(0),
++                    icon: const Icon(Icons.play_arrow_rounded),
++                    label: Text(video.parts.length > 1 ? '播放全部' : '播放'),
++                  ),
++                ),
++                Positioned(
++                  right: 10,
++                  bottom: 10,
++                  child: _DurationBadge(duration: video.duration),
++                ),
++              ],
++            ),
++          ),
++        ),
++        const SizedBox(height: 16),
++        Text(
++          video.title,
++          style: theme.textTheme.titleLarge?.copyWith(
++            fontWeight: FontWeight.w700,
++            height: 1.35,
++          ),
++        ),
++        const SizedBox(height: 8),
++        Wrap(
++          spacing: 12,
++          runSpacing: 6,
++          crossAxisAlignment: WrapCrossAlignment.center,
++          children: [
++            Text(
++              video.author,
++              style: theme.textTheme.bodyMedium?.copyWith(
++                color: colors.onSurfaceVariant,
++              ),
++            ),
++            _Stat(
++              icon: Icons.play_circle_outline_rounded,
++              value: _formatCount(video.viewCount),
++            ),
++            _Stat(
++              icon: Icons.thumb_up_alt_outlined,
++              value: _formatCount(video.likeCount),
++            ),
++            _Stat(
++              icon: Icons.bookmark_border_rounded,
++              value: _formatCount(video.favoriteCount),
++            ),
++          ],
++        ),
++        if (video.description.trim().isNotEmpty) ...[
++          const SizedBox(height: 12),
++          Text(
++            video.description,
++            maxLines: 4,
++            overflow: TextOverflow.ellipsis,
++            style: theme.textTheme.bodySmall?.copyWith(
++              color: colors.onSurfaceVariant,
++              height: 1.55,
++            ),
++          ),
++        ],
++        if (video.parts.length > 1) ...[
++          const SizedBox(height: 18),
++          Row(
++            children: [
++              Text(
++                '分集',
++                style: theme.textTheme.titleMedium?.copyWith(
++                  fontWeight: FontWeight.w700,
++                ),
++              ),
++              const SizedBox(width: 8),
++              Text(
++                '${video.parts.length} 集',
++                style: theme.textTheme.bodySmall?.copyWith(
++                  color: colors.onSurfaceVariant,
++                ),
++              ),
++            ],
++          ),
++          const SizedBox(height: 8),
++          for (var index = 0; index < video.parts.length; index++)
++            _PartTile(part: video.parts[index], onTap: () => _select(index)),
++        ] else ...[
++          const SizedBox(height: 16),
++          FilledButton.icon(
++            onPressed: () => _select(0),
++            icon: const Icon(Icons.play_arrow_rounded),
++            label: const Text('开始播放'),
++          ),
++        ],
++      ],
++    );
++  }
++}
++
++class _Stat extends StatelessWidget {
++  const _Stat({required this.icon, required this.value});
++
++  final IconData icon;
++  final String value;
++
++  @override
++  Widget build(BuildContext context) {
++    final colors = Theme.of(context).colorScheme;
++    return Row(
++      mainAxisSize: MainAxisSize.min,
++      children: [
++        Icon(icon, size: 15, color: colors.onSurfaceVariant),
++        const SizedBox(width: 4),
++        Text(
++          value,
++          style: Theme.of(context).textTheme.labelSmall
++              ?.copyWith(color: colors.onSurfaceVariant),
++        ),
++      ],
++    );
++  }
++}
++
++class _PartTile extends StatelessWidget {
++  const _PartTile({required this.part, required this.onTap});
++
++  final BiliPart part;
++  final VoidCallback onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colors = theme.colorScheme;
++    return Padding(
++      padding: const EdgeInsets.only(bottom: 8),
++      child: Material(
++        color: colors.surfaceContainerLow,
++        borderRadius: BorderRadius.circular(14),
++        child: InkWell(
++          borderRadius: BorderRadius.circular(14),
++          onTap: onTap,
++          child: Padding(
++            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
++            child: Row(
++              children: [
++                Container(
++                  width: 34,
++                  height: 34,
++                  alignment: Alignment.center,
++                  decoration: BoxDecoration(
++                    color: colors.primaryContainer.withValues(alpha: .75),
++                    borderRadius: BorderRadius.circular(10),
++                  ),
++                  child: Text(
++                    '${part.page}',
++                    style: theme.textTheme.labelLarge?.copyWith(
++                      color: colors.onPrimaryContainer,
++                      fontWeight: FontWeight.w700,
++                    ),
++                  ),
++                ),
++                const SizedBox(width: 12),
++                Expanded(
++                  child: Text(
++                    part.title.isEmpty ? '第 ${part.page} 集' : part.title,
++                    maxLines: 2,
++                    overflow: TextOverflow.ellipsis,
++                    style: theme.textTheme.bodyMedium?.copyWith(
++                      fontWeight: FontWeight.w600,
++                    ),
++                  ),
++                ),
++                const SizedBox(width: 8),
++                Text(
++                  _formatDuration(part.duration),
++                  style: theme.textTheme.labelSmall?.copyWith(
++                    color: colors.onSurfaceVariant,
++                  ),
++                ),
++                const SizedBox(width: 6),
++                Icon(Icons.play_arrow_rounded, color: colors.primary),
++              ],
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
++
++String _formatDuration(Duration duration) {
++  final seconds = duration.inSeconds < 0 ? 0 : duration.inSeconds;
++  final hours = seconds ~/ 3600;
++  final minutes = (seconds ~/ 60) % 60;
++  final rest = (seconds % 60).toString().padLeft(2, '0');
++  return hours > 0
++      ? '$hours:${minutes.toString().padLeft(2, '0')}:$rest'
++      : '$minutes:$rest';
++}
++
++String _formatCount(int value) {
++  if (value <= 0) return '0';
++  if (value >= 100000000) {
++    return '${(value / 100000000).toStringAsFixed(1)}亿';
++  }
++  if (value >= 10000) {
++    return '${(value / 10000).toStringAsFixed(value >= 100000 ? 0 : 1)}万';
++  }
++  return '$value';
++}
+diff --git a/lib/pages/player_panel.dart b/lib/pages/player_panel.dart
+index 4624987..6148ca4 100644
+--- a/lib/pages/player_panel.dart
++++ b/lib/pages/player_panel.dart
+@@ -362,8 +362,9 @@ class _PlayerPanelState extends State<PlayerPanel> {
+   PageController _pages = PageController(keepPage: false);
+   final _retiredPages = <PageController>{};
+   int _paneCount = 1, _secondaryPage = 1;
+-  (int, bool)? _pendingPaneLayout;
++  (int, bool, bool)? _pendingPaneLayout;
+   bool _configuredManuscript = true;
++  bool _configuredComments = true;
+   bool _changingPaneLayout = false;
+   final _visitedPages = <int>{0};
+   int _selectedPage = 0;
+@@ -600,6 +601,10 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     );
+     if (!mounted || !widget.expanded) return;
+     final track = _runtime.player.current;
++    if (track?.isExternal == true) {
++      if (_creatorAlbum != null) setState(() => _creatorAlbum = null);
++      return;
++    }
+     if (track?.id != _creatorTrackId || track?.albumId != _creatorAlbumId) {
+       unawaited(_refreshCreator());
+       return;
+@@ -623,6 +628,16 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     );
+     final runtime = _runtime;
+     final track = runtime.player.current;
++    if (track?.isExternal == true) {
++      _creatorRequest++;
++      _creatorCancelled?.complete();
++      _creatorCancelled = null;
++      _creatorAlbum = null;
++      _creatorTrackId = track?.id;
++      _creatorAlbumId = null;
++      _creatorResolvedAlbumId = null;
++      return;
++    }
+     final trackId = track?.id, albumId = track?.albumId;
+     final request = ++_creatorRequest;
+     _creatorCancelled?.complete();
+@@ -712,6 +727,31 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     AppLog.instance.trace(
+       "lib/pages/player_panel.dart::_PlayerPanelState._refreshManuscript",
+     );
++    final activeTrack = _runtime.player.current;
++    if (activeTrack?.isExternal == true) {
++      _manuscriptRequest++;
++      _manuscriptCancelled?.complete();
++      _manuscriptCancelled = null;
++      if (mounted &&
++          (_manuscript != null ||
++              _manuscriptLoaded ||
++              _manuscriptLoading ||
++              _manuscriptTrackId != activeTrack?.id)) {
++        setState(() {
++          _manuscriptClient = null;
++          _manuscriptKey = null;
++          _manuscriptTrackId = activeTrack?.id;
++          _manuscript = null;
++          _manuscriptError = null;
++          _manuscriptLoaded = true;
++          _manuscriptLoading = false;
++          if (_selectedPage == 1 || _selectedPage == 2) _selectedPage = 0;
++          if (_secondaryPage == 1 || _secondaryPage == 2) _secondaryPage = 3;
++          _visitedPages.add(3);
++        });
++      }
++      return Future.value();
++    }
+     return AppLog.instance.runWithErrorScope(() async {
+       AppLog.instance.trace(
+         "lib/pages/player_panel.dart::_PlayerPanelState._refreshManuscript.closure#1",
+@@ -845,14 +885,22 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     AppLog.instance.trace(
+       'lib/pages/player_panel.dart::_PlayerPanelState._hasManuscript.get',
+     );
++    if (_runtime.player.current?.isExternal == true) return false;
+     return !_manuscriptLoaded || _manuscript != null;
+   }
+ 
++  bool get _hasComments {
++    AppLog.instance.trace(
++      'lib/pages/player_panel.dart::_PlayerPanelState._hasComments.get',
++    );
++    return _runtime.player.current?.isExternal != true;
++  }
++
+   List<int> get _pageOrder {
+     AppLog.instance.trace(
+       'lib/pages/player_panel.dart::_PlayerPanelState._pageOrder.get',
+     );
+-    final secondary = [if (_hasManuscript) 1, 2, 3];
++    final secondary = [if (_hasManuscript) 1, if (_hasComments) 2, 3];
+     return [
+       0,
+       if (_paneCount == 2) _secondaryPage,
+@@ -865,8 +913,10 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     AppLog.instance.trace(
+       'lib/pages/player_panel.dart::_PlayerPanelState._configurePanes',
+     );
+-    final layout = (count, _hasManuscript);
+-    if (count == _paneCount && _hasManuscript == _configuredManuscript) {
++    final layout = (count, _hasManuscript, _hasComments);
++    if (count == _paneCount &&
++        _hasManuscript == _configuredManuscript &&
++        _hasComments == _configuredComments) {
+       _pendingPaneLayout = null;
+       return;
+     }
+@@ -886,6 +936,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
+         );
+         _paneCount = count;
+         _configuredManuscript = _hasManuscript;
++        _configuredComments = _hasComments;
+         _pages = PageController(
+           keepPage: false,
+           viewportFraction: 1 / count,
+@@ -1069,9 +1120,26 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     AppLog.instance.trace(
+       "lib/pages/player_panel.dart::_PlayerPanelState._refreshLikes",
+     );
++    final track = _runtime.player.current;
++    if (track?.isExternal == true) {
++      _likeRequest++;
++      _likeCountRequest++;
++      _likeClient = null;
++      _likeKey = null;
++      _likeTrackId = track?.id;
++      setState(() {
++        _likeCount = null;
++        _favoriteCount = null;
++        _liked = false;
++        _likeBusy = false;
++        _likeCountLoading = false;
++        _likeError = null;
++        _likeCountError = null;
++      });
++      return;
++    }
+     final client = _runtime.player.currentClient,
+         key = _runtime.player.currentClient.cacheIdentity;
+-    final track = _runtime.player.current;
+     final sameContext =
+         identical(client, _likeClient) &&
+         key == _likeKey &&
+@@ -1268,6 +1336,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     AppLog.instance.trace(
+       "lib/pages/player_panel.dart::_PlayerPanelState._likeControl",
+     );
++    if (track?.isExternal == true) return const SizedBox.shrink();
+     final current =
+         track != null &&
+         identical(_likeClient, _runtime.player.currentClient) &&
+@@ -1338,9 +1407,20 @@ class _PlayerPanelState extends State<PlayerPanel> {
+         "lib/pages/player_panel.dart::_PlayerPanelState._refreshFavorite.closure#1",
+       );
+ 
++      final track = _runtime.player.current;
++      if (track?.isExternal == true) {
++        _favoriteRequest++;
++        _favoriteClient = null;
++        _favoriteKey = null;
++        _favoriteTrackId = track?.id;
++        _favorite = null;
++        _favoriteError = null;
++        _favoriteBusy = false;
++        _favoriteMutating = false;
++        return;
++      }
+       final client = _runtime.player.currentClient,
+           key = _runtime.player.currentClient.cacheIdentity;
+-      final track = _runtime.player.current;
+       final request = ++_favoriteRequest;
+       _favoriteClient = client;
+       _favoriteKey = key;
+@@ -1530,6 +1610,27 @@ class _PlayerPanelState extends State<PlayerPanel> {
+     AppLog.instance.trace(
+       "lib/pages/player_panel.dart::_PlayerPanelState._favoriteControl",
+     );
++    if (track?.isExternal == true) {
++      return ListenableBuilder(
++        listenable: _runtime.musicLibrary,
++        builder: (context, _) {
++          final saved = _runtime.musicLibrary.isFavorite(track!.id);
++          return PlaybackActionButton(
++            menuItem: menuItem,
++            menuValue: menuItem ? (saved ? '已收藏' : null) : null,
++            tooltip: saved ? '取消收藏' : '收藏',
++            onPressed: () {
++              unawaited(_runtime.musicLibrary.toggleFavorite(track));
++            },
++            icon: AppIcon(
++              saved ? Icons.favorite_rounded : Icons.favorite_border_rounded,
++              size: 20,
++            ),
++            label: '收藏',
++          );
++        },
++      );
++    }
+     final current =
+         track != null &&
+         identical(_likeClient, _runtime.player.currentClient) &&
+@@ -2379,12 +2480,16 @@ class _PlayerPanelState extends State<PlayerPanel> {
+                 fontWeight: FontWeight.w700,
+               ),
+             ),
++            if (track?.isExternal == true) ...[
++              SizedBox(height: compact ? 4 : 8),
++              _ExternalSourceChip(source: track!.source),
++            ],
+             if (track != null &&
+                 (track.albumId.isNotEmpty ||
+                     track.album.isNotEmpty ||
+                     artist.isNotEmpty)) ...[
+               SizedBox(height: compact ? 4 : 10),
+-              if (track.albumId.isNotEmpty)
++              if (track.albumId.isNotEmpty && track.isXmly)
+                 TextButton(
+                   key: const ValueKey('playerAlbumLink'),
+                   onPressed: () {
+@@ -2419,7 +2524,32 @@ class _PlayerPanelState extends State<PlayerPanel> {
+                     color: colors.onSurfaceVariant,
+                   ),
+                 ),
+-              if (artist.isNotEmpty)
++              if (artist.isNotEmpty && track.isExternal)
++                Padding(
++                  padding: const EdgeInsets.symmetric(vertical: 8),
++                  child: Row(
++                    mainAxisSize: MainAxisSize.min,
++                    children: [
++                      Icon(
++                        Icons.person_outline_rounded,
++                        size: 18,
++                        color: colors.onSurfaceVariant,
++                      ),
++                      const SizedBox(width: 6),
++                      Flexible(
++                        child: Text(
++                          artist,
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: theme.textTheme.bodySmall?.copyWith(
++                            color: colors.onSurfaceVariant,
++                          ),
++                        ),
++                      ),
++                    ],
++                  ),
++                )
++              else if (artist.isNotEmpty)
+                 Tooltip(
+                   message: '查看主播：$artist',
+                   child: TextButton(
+@@ -2484,11 +2614,35 @@ class _PlayerPanelState extends State<PlayerPanel> {
+             ],
+           ],
+         );
+-        final shortcuts = playerShortcuts(_runtime);
++        final external = track?.isExternal == true;
++        var shortcuts = playerShortcuts(_runtime)
++            .where(
++              (action) =>
++                  !external ||
++                  const {
++                    PlayerShortcut.mode,
++                    PlayerShortcut.speed,
++                    PlayerShortcut.volume,
++                    PlayerShortcut.sleep,
++                    PlayerShortcut.favorite,
++                  }.contains(action),
++            )
++            .toList();
++        if (external && !shortcuts.contains(PlayerShortcut.favorite)) {
++          shortcuts = [PlayerShortcut.favorite, ...shortcuts];
++        }
+         Widget actionControl(PlayerShortcut action, {bool menuItem = false}) {
+           AppLog.instance.trace(
+             'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.actionControl',
+           );
++          if (external &&
++              const {
++                PlayerShortcut.like,
++                PlayerShortcut.skip,
++                PlayerShortcut.bookmark,
++              }.contains(action)) {
++            return const SizedBox.shrink();
++          }
+           return switch (action) {
+             PlayerShortcut.mode => PlaybackModeButton(
+               runtime: _runtime,
+@@ -2621,7 +2775,13 @@ class _PlayerPanelState extends State<PlayerPanel> {
+           ),
+           menuChildren: [
+             for (final action in PlayerShortcut.values)
+-              if (!shortcuts.contains(action))
++              if (!shortcuts.contains(action) &&
++                  !(external &&
++                      const {
++                        PlayerShortcut.like,
++                        PlayerShortcut.skip,
++                        PlayerShortcut.bookmark,
++                      }.contains(action)))
+                 SizedBox(
+                   width: math.min(280, MediaQuery.sizeOf(context).width - 32),
+                   child: actionControl(action, menuItem: true),
+@@ -2751,7 +2911,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
+                     for (final (index, label) in [
+                       if (_paneCount == 1) (0, '播放'),
+                       if (_hasManuscript) (1, '文稿'),
+-                      (2, '评论'),
++                      if (_hasComments) (2, '评论'),
+                       if (_selectedPage == 3 ||
+                           (_paneCount == 2 && _secondaryPage == 3))
+                         (3, '播放列表'),
+@@ -2967,6 +3127,56 @@ class _PlayerPanelState extends State<PlayerPanel> {
+   }
+ }
+ 
++class _ExternalSourceChip extends StatelessWidget {
++  const _ExternalSourceChip({required this.source});
++
++  final String source;
++
++  @override
++  Widget build(BuildContext context) {
++    final (label, icon, color) = switch (source) {
++      'bilibili' => (
++        'B 站',
++        Icons.smart_display_outlined,
++        const Color(0xFFFB7299),
++      ),
++      'netease' => (
++        '网易云',
++        Icons.library_music_outlined,
++        const Color(0xFFE5484D),
++      ),
++      'qq' => ('QQ 音乐', Icons.graphic_eq_rounded, const Color(0xFF23B779)),
++      _ => (
++        '音乐',
++        Icons.music_note_rounded,
++        Theme.of(context).colorScheme.primary,
++      ),
++    };
++    return Align(
++      alignment: Alignment.centerLeft,
++      child: Container(
++        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
++        decoration: BoxDecoration(
++          color: color.withValues(alpha: .12),
++          borderRadius: BorderRadius.circular(99),
++        ),
++        child: Row(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            Icon(icon, size: 14, color: color),
++            const SizedBox(width: 4),
++            Text(
++              label,
++              style: Theme.of(context).textTheme.labelSmall
++                  ?.copyWith(color: color, fontWeight: FontWeight.w700),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
+ class _PlayerPage extends StatefulWidget {
+   const _PlayerPage({required this.child, required this.visible, super.key});
+ 
+diff --git a/lib/pages/player_queue_panel.dart b/lib/pages/player_queue_panel.dart
+index 42b283f..842ef3a 100644
+--- a/lib/pages/player_queue_panel.dart
++++ b/lib/pages/player_queue_panel.dart
+@@ -279,7 +279,7 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
+                                         CrossAxisAlignment.start,
+                                     children: [
+                                       AdaptiveText(
+-                                        '${_tracks.length} 集 · ${player.queueSource == 'album' ? '专辑播放' : player.queueSourceLabel}',
++                                        '${_tracks.length} ${player.queueSource == 'external' ? '首' : '集'} · ${player.queueSource == 'album' ? '专辑播放' : player.queueSourceLabel}',
+                                         style: Theme.of(context)
+                                             .textTheme
+                                             .bodySmall,
+@@ -514,7 +514,9 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
+                                     children: [
+                                       IconButton(
+                                         tooltip: '下一集播放',
+-                                        icon: const AppIcon(Icons.playlist_play),
++                                        icon: const AppIcon(
++                                          Icons.playlist_play,
++                                        ),
+                                         onPressed:
+                                             _busy || index == player.cursor
+                                             ? null
+diff --git a/lib/pages/shell_page.dart b/lib/pages/shell_page.dart
+index b54e698..44c81b5 100644
+--- a/lib/pages/shell_page.dart
++++ b/lib/pages/shell_page.dart
+@@ -19,11 +19,17 @@ import '../services/update_service.dart';
+ import 'settings_page.dart';
+ import 'home_page.dart';
+ import 'listening_page.dart';
++import 'music_hub_page.dart';
+ import '../models/xmly_models.dart';
+ import 'download_page.dart';
+ 
+ const _destinations = [
+   (label: '发现', icon: Icons.home_outlined, selected: Icons.home),
++  (
++    label: '音乐',
++    icon: Icons.library_music_outlined,
++    selected: Icons.library_music,
++  ),
+   (label: '听过', icon: Icons.headphones_outlined, selected: Icons.headphones),
+   (label: '下载', icon: Icons.download_outlined, selected: Icons.download),
+   (label: '设置', icon: Icons.settings_outlined, selected: Icons.settings),
+@@ -354,6 +360,7 @@ class _ShellPageState extends State<ShellPage> {
+                               onDownload: _download,
+                               onPlayAlbum: widget.runtime.player.playAlbum,
+                             ),
++                            MusicHubPage(runtime: widget.runtime),
+                             ListeningPage(
+                               runtime: widget.runtime,
+                               onDownload: _download,
+diff --git a/lib/services/app_runtime.dart b/lib/services/app_runtime.dart
+index 49f4035..9d1616f 100644
+--- a/lib/services/app_runtime.dart
++++ b/lib/services/app_runtime.dart
+@@ -22,6 +22,8 @@ import 'usage_ledger.dart';
+ import '../models/xmly_models.dart';
+ import 'download_service.dart';
+ import 'media_pipeline.dart';
++import 'music_library.dart';
++import 'music_source_service.dart';
+ import 'player_service.dart';
+ import 'system_media_service.dart';
+ import 'app_log.dart';
+@@ -35,6 +37,8 @@ class AppRuntime extends ChangeNotifier {
+       urlCacheDirectory: p.join(storage.directory, 'audio-url-cache'),
+     );
+     albumCache = AlbumCache(p.join(storage.directory, 'album-cache'));
++    musicLibrary = MusicLibrary(storage: storage);
++    musicSources = MusicSourceService();
+     accounts = AccountService(
+       storage: storage,
+       secrets: secrets,
+@@ -148,6 +152,7 @@ class AppRuntime extends ChangeNotifier {
+       downloads: downloads,
+       pipeline: pipeline,
+       anonymous: anonymous,
++      musicSources: musicSources,
+       prepareDownload: (tracks, {String? accountIdentity}) {
+         AppLog.instance.trace(
+           "lib/services/app_runtime.dart::AppRuntime.new.closure#6",
+@@ -192,6 +197,8 @@ class AppRuntime extends ChangeNotifier {
+   final CredentialStore secrets;
+   late final XmlyClient anonymous;
+   late final AlbumCache albumCache;
++  late final MusicLibrary musicLibrary;
++  late final MusicSourceService musicSources;
+   late final AccountService accounts;
+   late final UsageLedger ledger;
+   late final MediaPipeline pipeline;
+@@ -410,6 +417,9 @@ class AppRuntime extends ChangeNotifier {
+           return accounts.close(preserveState: true);
+         }),
+         cleanup(albumCache.close),
++        cleanup(() async {
++          musicSources.close();
++        }),
+         cleanup(pipeline.close),
+         cleanup(() async {
+           AppLog.instance.trace(
+@@ -1296,6 +1306,9 @@ class AppRuntime extends ChangeNotifier {
+               await albumCache.close();
+               albumCache.removeListener(_albumCacheChanged);
+             },
++            () async {
++              musicSources.close();
++            },
+             // Drain final history sync while the account client can still finish it.
+             () {
+               AppLog.instance.trace(
+diff --git b/lib/services/music_library.dart b/lib/services/music_library.dart
+new file mode 100644
+index 0000000..ee7061f
+--- /dev/null
++++ b/lib/services/music_library.dart
+@@ -0,0 +1,145 @@
++import 'dart:async';
++
++import 'package:flutter/foundation.dart';
++
++import '../models/xmly_models.dart';
++import '../storage/app_storage.dart';
++import 'app_log.dart';
++
++/// Local favorites and recent plays for tracks supplied by music sources.
++///
++/// XMPlus deliberately keeps these separate from Ximalaya's server-side
++/// favorites and cloud history, so switching accounts never mixes libraries.
++class MusicLibrary extends ChangeNotifier {
++  MusicLibrary({required this.storage}) {
++    AppLog.instance.trace('lib/services/music_library.dart::new');
++    _reload();
++  }
++
++  static const _maxFavorites = 300;
++  static const _maxRecent = 40;
++
++  final AppStorage storage;
++  List<Track> _favorites = const [];
++  List<Track> _recent = const [];
++  Future<void>? _write;
++  bool _disposed = false;
++  String? error;
++
++  List<Track> get favorites => List.unmodifiable(_favorites);
++  List<Track> get recent => List.unmodifiable(_recent);
++
++  bool isFavorite(String id) => _favorites.any((track) => track.id == id);
++
++  void _reload() {
++    final raw = storage.state['musicLibrary'];
++    final value = raw is Map ? raw : const {};
++    _favorites = _decode(value['favorites']);
++    _recent = _decode(value['recent']);
++  }
++
++  List<Track> _decode(Object? value) {
++    if (value is! List) return const [];
++    final result = <Track>[];
++    final seen = <String>{};
++    for (final item in value) {
++      if (item is! Map) continue;
++      try {
++        final track = Track.fromJson(Map<String, dynamic>.from(item));
++        if (!track.isExternal || !seen.add(track.id)) continue;
++        result.add(track);
++      } on FormatException {
++        // Ignore a damaged entry and keep the remaining library usable.
++      } on ArgumentError {
++        // Ignore a damaged entry and keep the remaining library usable.
++      }
++    }
++    return result;
++  }
++
++  Future<void> toggleFavorite(Track track) async {
++    if (!track.isExternal) return;
++    final next = [..._favorites];
++    final index = next.indexWhere((item) => item.id == track.id);
++    if (index >= 0) {
++      next.removeAt(index);
++    } else {
++      next.insert(0, track);
++      if (next.length > _maxFavorites)
++        next.removeRange(_maxFavorites, next.length);
++    }
++    _favorites = next;
++    notifyListeners();
++    await _persist();
++  }
++
++  Future<void> removeFavorite(String id) async {
++    if (!_favorites.any((track) => track.id == id)) return;
++    _favorites = [..._favorites]..removeWhere((track) => track.id == id);
++    notifyListeners();
++    await _persist();
++  }
++
++  Future<void> markPlayed(Track track) async {
++    if (!track.isExternal) return;
++    final next = [track, ..._recent.where((item) => item.id != track.id)];
++    if (next.length > _maxRecent) next.removeRange(_maxRecent, next.length);
++    _recent = next;
++    notifyListeners();
++    await _persist();
++  }
++
++  Future<void> clearRecent() async {
++    if (_recent.isEmpty) return;
++    _recent = const [];
++    notifyListeners();
++    await _persist();
++  }
++
++  Future<void> _persist() {
++    final previous = _write;
++    final operation = () async {
++      if (previous != null) {
++        try {
++          await previous;
++        } catch (_) {
++          // A failed earlier write must not permanently block later changes.
++        }
++      }
++      try {
++        await storage.transaction((state) {
++          state['musicLibrary'] = {
++            'favorites': _favorites.map((track) => track.toJson()).toList(),
++            'recent': _recent.map((track) => track.toJson()).toList(),
++          };
++        });
++        error = null;
++      } catch (failure, stack) {
++        error = '保存失败，请检查存储空间';
++        AppLog.instance.write(
++          AppLogLevel.warning,
++          'music_library',
++          'Saving music library failed',
++          error: failure,
++          stackTrace: stack,
++        );
++        notifyListeners();
++      }
++    }();
++    _write = operation;
++    return operation.whenComplete(() {
++      if (identical(_write, operation)) _write = null;
++    });
++  }
++
++  @override
++  void dispose() {
++    _disposed = true;
++    super.dispose();
++  }
++
++  @override
++  void notifyListeners() {
++    if (!_disposed) super.notifyListeners();
++  }
++}
+diff --git b/lib/services/music_source_service.dart b/lib/services/music_source_service.dart
+new file mode 100644
+index 0000000..0f688b0
+--- /dev/null
++++ b/lib/services/music_source_service.dart
+@@ -0,0 +1,798 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:typed_data';
++
++import 'package:crypto/crypto.dart';
++
++import '../models/music_models.dart';
++import '../models/xmly_models.dart';
++import 'app_log.dart';
++
++/// Fetches public music metadata and resolves temporary playback URLs.
++///
++/// The provider logic is a Dart port of the public endpoints used by
++/// [bili-fm](https://github.com/vst93/bili-fm) and
++/// [Listen1](https://github.com/listen1/listen1). No provider SDK or cookie is
++/// required for the free/anonymous paths. Paywalled tracks fail with a clear
++/// message instead of bypassing access controls.
++class MusicSourceService {
++  MusicSourceService({HttpClient? client})
++    : _client =
++          client ??
++          (HttpClient()..connectionTimeout = const Duration(seconds: 12));
++
++  static const _userAgent =
++      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
++      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
++  static const _requestTimeout = Duration(seconds: 16);
++  static const _maxBodyBytes = 6 * 1024 * 1024;
++
++  final HttpClient _client;
++  String? _biliTicket;
++  DateTime? _biliTicketAt;
++
++  void close() {
++    AppLog.instance.trace('lib/services/music_source_service.dart::close');
++    _client.close(force: true);
++  }
++
++  Map<String, String> get _biliHeaders => {
++    'User-Agent': _userAgent,
++    'Referer': 'https://www.bilibili.com/',
++    'Origin': 'https://www.bilibili.com',
++    'Accept-Language': 'zh-CN,zh;q=0.9',
++  };
++
++  Future<BiliSearchPage> searchBilibili(
++    String keyword, {
++    int page = 1,
++    int pageSize = 20,
++  }) async {
++    final query = keyword.trim();
++    if (query.isEmpty) return const BiliSearchPage(items: [], hasMore: false);
++    final safePage = page < 1 ? 1 : page;
++    final safeSize = pageSize.clamp(1, 50);
++    final ticket = await _getBiliTicket();
++    final uri = Uri.https(
++      'api.bilibili.com',
++      '/x/web-interface/wbi/search/type',
++      {
++        'search_type': 'video',
++        'page': '$safePage',
++        'page_size': '$safeSize',
++        'order': 'totalrank',
++        'keyword': query,
++      },
++    );
++    Map<String, dynamic> response;
++    try {
++      response = await _getJson(
++        uri,
++        headers: {
++          ..._biliHeaders,
++          'Referer': 'https://search.bilibili.com/video',
++          'Origin': 'https://search.bilibili.com',
++          if (ticket != null) 'Cookie': 'bili_ticket=$ticket',
++        },
++      );
++    } on MusicSourceException {
++      if (ticket == null) rethrow;
++      _biliTicket = null;
++      _biliTicketAt = null;
++      response = await _getJson(
++        uri,
++        headers: {
++          ..._biliHeaders,
++          'Referer': 'https://search.bilibili.com/video',
++          'Origin': 'https://search.bilibili.com',
++        },
++      );
++    }
++    _checkBili(response);
++    final data = _map(response['data']);
++    final rawItems = data['result'];
++    final items = <BiliSearchResult>[];
++    if (rawItems is List) {
++      for (final raw in rawItems) {
++        final item = _map(raw);
++        final bvid = _string(item['bvid']);
++        if (!RegExp(r'^BV[0-9A-Za-z]{10}$').hasMatch(bvid)) continue;
++        items.add(
++          BiliSearchResult(
++            bvid: bvid,
++            aid: _int(item['aid']),
++            title: _cleanTitle(_string(item['title'])),
++            author: _string(item['author']),
++            description: _cleanTitle(_string(item['description'])),
++            coverUrl:
++                _normalizeCover(_string(item['pic'])) ??
++                Uri.parse('https://i0.hdslb.com/bfs/archive/placeholder.png'),
++            duration: _parseClock(
++              _string(item['duration']).isNotEmpty
++                  ? _string(item['duration'])
++                  : _string(item['length']),
++            ),
++            playCount: _int(item['play']),
++          ),
++        );
++      }
++    }
++    final totalPages = _int(data['numPages']);
++    return BiliSearchPage(
++      items: items,
++      hasMore: totalPages > 0 ? safePage < totalPages : items.isNotEmpty,
++    );
++  }
++
++  Future<List<BiliSearchResult>> popularBilibili({int page = 1}) async {
++    final response = await _getJson(
++      Uri.https('api.bilibili.com', '/x/web-interface/popular', {
++        'pn': '${page < 1 ? 1 : page}',
++        'ps': '20',
++      }),
++      headers: _biliHeaders,
++    );
++    _checkBili(response);
++    final data = _map(response['data']);
++    final list = data['list'];
++    final items = <BiliSearchResult>[];
++    if (list is List) {
++      for (final raw in list) {
++        final item = _map(raw);
++        final bvid = _string(item['bvid']);
++        if (!RegExp(r'^BV[0-9A-Za-z]{10}$').hasMatch(bvid)) continue;
++        final owner = _map(item['owner']);
++        final stat = _map(item['stat']);
++        items.add(
++          BiliSearchResult(
++            bvid: bvid,
++            aid: _int(item['aid']),
++            title: _cleanTitle(_string(item['title'])),
++            author: _string(owner['name']),
++            description: _cleanTitle(_string(item['desc'])),
++            coverUrl:
++                _normalizeCover(_string(item['pic'])) ??
++                Uri.parse('https://i0.hdslb.com/bfs/archive/placeholder.png'),
++            duration: Duration(seconds: _int(item['duration'])),
++            playCount: _int(stat['view']),
++          ),
++        );
++      }
++    }
++    return items;
++  }
++
++  Future<BiliVideo> loadBiliVideo(String bvid) async {
++    final id = bvid.trim();
++    if (!RegExp(r'^BV[0-9A-Za-z]{10}$').hasMatch(id)) {
++      throw const MusicSourceException('invalid_bvid', '没有找到这个 B 站视频');
++    }
++    final response = await _getJson(
++      Uri.https('api.bilibili.com', '/x/web-interface/view', {'bvid': id}),
++      headers: _biliHeaders,
++    );
++    _checkBili(response);
++    final data = _map(response['data']);
++    final owner = _map(data['owner']);
++    final stat = _map(data['stat']);
++    final rawPages = data['pages'];
++    final parts = <BiliPart>[];
++    if (rawPages is List) {
++      for (final raw in rawPages) {
++        final item = _map(raw);
++        final cid = _int(item['cid']);
++        if (cid <= 0) continue;
++        parts.add(
++          BiliPart(
++            cid: cid,
++            page: _int(item['page']) > 0
++                ? _int(item['page'])
++                : parts.length + 1,
++            title: _cleanTitle(_string(item['part'])),
++            duration: Duration(seconds: _int(item['duration'])),
++          ),
++        );
++      }
++    }
++    if (parts.isEmpty) {
++      final cid = _int(data['cid']);
++      if (cid > 0) {
++        parts.add(
++          BiliPart(
++            cid: cid,
++            page: 1,
++            title: _cleanTitle(_string(data['title'])),
++            duration: Duration(seconds: _int(data['duration'])),
++          ),
++        );
++      }
++    }
++    if (parts.isEmpty) {
++      throw const MusicSourceException('no_parts', '这个视频暂时无法播放');
++    }
++    return BiliVideo(
++      bvid: id,
++      aid: _int(data['aid']),
++      title: _cleanTitle(_string(data['title'])),
++      description: _cleanTitle(_string(data['desc'])),
++      author: _string(owner['name']),
++      coverUrl:
++          _normalizeCover(_string(data['pic'])) ??
++          Uri.parse('https://i0.hdslb.com/bfs/archive/placeholder.png'),
++      duration: Duration(seconds: _int(data['duration'])),
++      parts: List.unmodifiable(parts),
++      viewCount: _int(stat['view']),
++      likeCount: _int(stat['like']),
++      coinCount: _int(stat['coin']),
++      favoriteCount: _int(stat['favorite']),
++    );
++  }
++
++  List<Track> tracksFromBiliVideo(BiliVideo video) {
++    final multiPart = video.parts.length > 1;
++    return [
++      for (final part in video.parts)
++        Track.external(
++          source: 'bilibili',
++          id: '${video.bvid}:${part.cid}',
++          title: multiPart && part.title.isNotEmpty ? part.title : video.title,
++          artist: video.author,
++          album: video.title,
++          duration: part.duration.inMilliseconds / 1000,
++          coverUrl: video.coverUrl,
++          intro: video.description,
++          raw: {
++            'bvid': video.bvid,
++            'aid': video.aid,
++            'cid': part.cid,
++            'page': part.page,
++            'page_title': part.title,
++            'video_title': video.title,
++            'view': video.viewCount,
++            'like': video.likeCount,
++          },
++        ),
++    ];
++  }
++
++  Future<List<Track>> searchNetease(String keyword, {int page = 1}) async {
++    final query = keyword.trim();
++    if (query.isEmpty) return const [];
++    final uri = Uri.https('music.163.com', '/api/search/get/web', {
++      's': query,
++      'type': '1',
++      'offset': '${((page < 1 ? 1 : page) - 1) * 20}',
++      'limit': '20',
++    });
++    final response = await _getJson(
++      uri,
++      headers: {
++        'User-Agent': _userAgent,
++        'Referer': 'https://music.163.com/',
++        'Accept-Language': 'zh-CN,zh;q=0.9',
++      },
++    );
++    final code = _int(response['code']);
++    if (code != 200 && code != 0) {
++      throw const MusicSourceException(
++        'netease_unavailable',
++        '网易云音乐暂时无法搜索，请稍后重试',
++      );
++    }
++    final result = _map(response['result']);
++    final rawSongs = result['songs'];
++    final tracks = <Track>[];
++    if (rawSongs is List) {
++      for (final raw in rawSongs) {
++        final song = _map(raw);
++        final id = _string(song['id']);
++        if (id.isEmpty) continue;
++        final album = _map(song['album']);
++        final artists = song['artists'] ?? song['ar'];
++        final names = <String>[];
++        if (artists is List) {
++          for (final artist in artists) {
++            final name = _string(_map(artist)['name']);
++            if (name.isNotEmpty) names.add(name);
++          }
++        }
++        final durationMs = _int(song['duration'] ?? song['dt']);
++        tracks.add(
++          Track.external(
++            source: 'netease',
++            id: id,
++            title: _cleanTitle(_string(song['name'])),
++            artist: names.join(' / '),
++            album: _cleanTitle(_string(album['name'])),
++            duration: durationMs / 1000,
++            coverUrl: _normalizeUrl(
++              _string(album['picUrl'] ?? album['picUrl_str']),
++            ),
++            raw: {
++              'song_id': id,
++              'fee': _int(song['fee']),
++              'alias': _string(song['alias']),
++            },
++          ),
++        );
++      }
++    }
++    return tracks;
++  }
++
++  Future<List<Track>> searchQQ(String keyword, {int page = 1}) async {
++    final query = keyword.trim();
++    if (query.isEmpty) return const [];
++    final uri = Uri.https('c.y.qq.com', '/soso/fcgi-bin/client_search_cp', {
++      'p': '${page < 1 ? 1 : page}',
++      'n': '20',
++      'w': query,
++      'format': 'json',
++    });
++    final response = await _getJson(
++      uri,
++      headers: {
++        'User-Agent': _userAgent,
++        'Referer': 'https://y.qq.com/',
++        'Accept-Language': 'zh-CN,zh;q=0.9',
++      },
++    );
++    if (_int(response['code']) != 0) {
++      throw const MusicSourceException('qq_unavailable', 'QQ 音乐暂时无法搜索，请稍后重试');
++    }
++    final data = _map(response['data']);
++    final song = _map(data['song']);
++    final rawSongs = song['list'];
++    final tracks = <Track>[];
++    if (rawSongs is List) {
++      for (final raw in rawSongs) {
++        final item = _map(raw);
++        final mid = _string(item['songmid']);
++        if (mid.isEmpty) continue;
++        final singers = item['singer'];
++        final names = <String>[];
++        if (singers is List) {
++          for (final singer in singers) {
++            final name = _string(_map(singer)['name']);
++            if (name.isNotEmpty) names.add(name);
++          }
++        }
++        final albumMid = _string(item['albummid']);
++        final pay = _map(item['pay']);
++        tracks.add(
++          Track.external(
++            source: 'qq',
++            id: mid,
++            title: _cleanTitle(_string(item['songname'])),
++            artist: names.join(' / '),
++            album: _cleanTitle(_string(item['albumname'])),
++            duration: _int(item['interval']).toDouble(),
++            coverUrl: albumMid.isEmpty
++                ? null
++                : Uri.parse(
++                    'https://y.gtimg.cn/music/photo_new/T002R300x300M000$albumMid.jpg',
++                  ),
++            raw: {
++              'song_mid': mid,
++              'song_id': _int(item['songid']),
++              'payplay': _int(pay['payplay']),
++            },
++          ),
++        );
++      }
++    }
++    return tracks;
++  }
++
++  Future<ExternalAudio> resolve(Track track) async {
++    if (!track.isExternal) {
++      throw const MusicSourceException('not_external', '这不是外部音乐');
++    }
++    switch (track.source) {
++      case 'bilibili':
++        return _resolveBilibili(track);
++      case 'netease':
++        return _resolveNetease(track);
++      case 'qq':
++        return _resolveQQ(track);
++      default:
++        throw MusicSourceException('unsupported_source', '暂不支持这个音乐来源');
++    }
++  }
++
++  Future<ExternalAudio> _resolveBilibili(Track track) async {
++    var aid = _int(track.raw['aid']);
++    var cid = _int(track.raw['cid']);
++    if (aid <= 0 || cid <= 0) {
++      // Older locally saved progress entries may only carry the namespaced
++      // id. Refresh the small video metadata instead of failing playback.
++      final idParts = track.externalId.split(':');
++      final bvid = _string(track.raw['bvid']).isNotEmpty
++          ? _string(track.raw['bvid'])
++          : idParts.first;
++      final video = await loadBiliVideo(bvid);
++      aid = video.aid;
++      if (cid <= 0) {
++        final wanted = idParts.length > 1 ? int.tryParse(idParts[1]) : null;
++        var matched = 0;
++        for (final part in video.parts) {
++          if (part.cid == wanted) {
++            matched = part.cid;
++            break;
++          }
++        }
++        cid = matched > 0 ? matched : video.parts.first.cid;
++      }
++    }
++    if (aid <= 0 || cid <= 0) {
++      throw const MusicSourceException(
++        'invalid_bilibili_track',
++        '这个 B 站视频暂时无法播放',
++      );
++    }
++    final mediaHeaders = {
++      'User-Agent': _userAgent,
++      'Referer': 'https://www.bilibili.com/',
++    };
++    final uri = Uri.https('api.bilibili.com', '/x/player/playurl', {
++      'avid': '$aid',
++      'cid': '$cid',
++      'qn': '0',
++      'fnval': '16',
++      'fourk': '1',
++      'type': 'json',
++    });
++    // Prefer the highest-bitrate AAC-LC DASH audio track. Any failure here
++    // falls through to the lower-quality html5 durl, which some videos require.
++    try {
++      final response = await _getJson(uri, headers: _biliHeaders);
++      if (_int(response['code']) == 0) {
++        final data = _map(response['data']);
++        final dash = _map(data['dash']);
++        final audios = dash['audio'];
++        String? best;
++        var bestBandwidth = -1;
++        if (audios is List) {
++          for (final raw in audios) {
++            final audio = _map(raw);
++            final codecs = _string(audio['codecs']);
++            final baseUrl = _string(audio['baseUrl'] ?? audio['base_url']);
++            final bandwidth = _int(audio['bandwidth']);
++            if (codecs.startsWith('mp4a.40.2') &&
++                baseUrl.isNotEmpty &&
++                bandwidth > bestBandwidth) {
++              best = baseUrl;
++              bestBandwidth = bandwidth;
++            }
++          }
++        }
++        final selected = _normalizeCover(best ?? '');
++        if (selected != null) {
++          return ExternalAudio(uri: selected, headers: mediaHeaders);
++        }
++      }
++    } on MusicSourceException {
++      // Fall through to the html5 endpoint below.
++    }
++    try {
++      final fallback = await _getJson(
++        Uri.https('api.bilibili.com', '/x/player/playurl', {
++          'avid': '$aid',
++          'cid': '$cid',
++          'qn': '0',
++          'type': 'json',
++          'platform': 'html5',
++        }),
++        headers: _biliHeaders,
++      );
++      if (_int(fallback['code']) == 0) {
++        final data = _map(fallback['data']);
++        final durl = data['durl'];
++        if (durl is List && durl.isNotEmpty) {
++          final selected = _normalizeCover(_string(_map(durl.first)['url']));
++          if (selected != null) {
++            return ExternalAudio(uri: selected, headers: mediaHeaders);
++          }
++        }
++      }
++    } on MusicSourceException {
++      // Report one clear playback error below.
++    }
++    throw const MusicSourceException('bilibili_unavailable', '这个视频暂时无法播放');
++  }
++
++  Future<ExternalAudio> _resolveNetease(Track track) async {
++    final id = _string(track.raw['song_id']).isNotEmpty
++        ? _string(track.raw['song_id'])
++        : track.externalId;
++    final headers = {
++      'User-Agent': _userAgent,
++      'Referer': 'https://music.163.com/',
++    };
++    // The public v1 endpoint reports a playable URL and an explicit null URL
++    // for restricted songs. Use it first, then fall back to the legacy outer
++    // redirect for networks where v1 is unavailable.
++    try {
++      final api = await _getJson(
++        Uri.https('music.163.com', '/api/song/enhance/player/url/v1', {
++          'ids': '[$id]',
++          'level': 'standard',
++          'encodeType': 'mp3',
++        }),
++        headers: headers,
++      );
++      final data = api['data'];
++      if (_int(api['code']) == 200 && data is List && data.isNotEmpty) {
++        final selected = _normalizeCover(_string(_map(data.first)['url']));
++        if (selected != null) {
++          return ExternalAudio(uri: selected, headers: headers);
++        }
++      }
++    } on MusicSourceException {
++      // Try the redirect endpoint below.
++    }
++    final outer = Uri.https('music.163.com', '/song/media/outer/url', {
++      'id': '$id.mp3',
++    });
++    try {
++      final request = await _client.getUrl(outer);
++      request.followRedirects = true;
++      request.maxRedirects = 5;
++      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
++      headers.forEach(request.headers.set);
++      final response = await request.close().timeout(_requestTimeout);
++      final rawFinalUri = response.redirects.isNotEmpty
++          ? response.redirects.last.location
++          : outer;
++      final finalUri =
++          _normalizeCover(rawFinalUri.toString()) ?? rawFinalUri;
++      final mime = response.headers.contentType?.mimeType ?? '';
++      final status = response.statusCode;
++      try {
++        await response.drain<void>().timeout(const Duration(seconds: 4));
++      } catch (_) {
++        // A tiny range probe may be aborted by the CDN; headers are enough.
++      }
++      if (status < 400 &&
++          (mime.startsWith('audio/') ||
++              mime.startsWith('video/') ||
++              mime == 'application/octet-stream')) {
++        return ExternalAudio(uri: finalUri, headers: headers);
++      }
++    } on MusicSourceException {
++      rethrow;
++    } catch (_) {
++      // Report the friendly restriction message below.
++    }
++    throw const MusicSourceException(
++      'netease_unavailable',
++      '这首歌暂无免费播放地址，可能需要登录或会员',
++    );
++  }
++
++  Future<ExternalAudio> _resolveQQ(Track track) async {
++    final mid = _string(track.raw['song_mid']).isNotEmpty
++        ? _string(track.raw['song_mid'])
++        : track.externalId;
++    const guid = '780782017';
++    final payload = {
++      'req_0': {
++        'module': 'vkey.GetVkeyServer',
++        'method': 'CgiGetVkey',
++        'param': {
++          'guid': guid,
++          'songmid': [mid],
++          'songtype': [0],
++          'uin': '0',
++          'loginflag': 1,
++          'platform': '20',
++        },
++      },
++      'comm': {'uin': 0, 'format': 'json', 'ct': 24, 'cv': 0},
++    };
++    final headers = {
++      'User-Agent': _userAgent,
++      'Referer': 'https://y.qq.com/',
++      'Accept-Language': 'zh-CN,zh;q=0.9',
++    };
++    final response = await _getJson(
++      Uri.https('u.y.qq.com', '/cgi-bin/musicu.fcg'),
++      method: 'POST',
++      body: jsonEncode(payload),
++      headers: {...headers, 'Content-Type': 'application/json'},
++    );
++    if (_int(response['code']) != 0) {
++      throw const MusicSourceException('qq_unavailable', 'QQ 音乐暂时无法获取播放地址');
++    }
++    final req = _map(response['req_0']);
++    final data = _map(req['data']);
++    final infos = data['midurlinfo'];
++    if (_int(req['code']) == 0 && infos is List && infos.isNotEmpty) {
++      final purl = _string(_map(infos.first)['purl']);
++      if (purl.isNotEmpty) {
++        final sipList = data['sip'];
++        final sip = sipList is List && sipList.isNotEmpty
++            ? _string(sipList.first)
++            : 'https://aqqmusic.tc.qq.com/';
++      final base = sip.endsWith('/') ? sip : '$sip/';
++      final secureBase = base.startsWith('http://')
++          ? 'https://${base.substring(7)}'
++          : base;
++      final resolved = _normalizeUrl('$secureBase$purl');
++        if (resolved != null)
++          return ExternalAudio(uri: resolved, headers: headers);
++      }
++    }
++    throw const MusicSourceException('qq_unavailable', '这首歌暂无免费播放地址，可能需要登录或会员');
++  }
++
++  Future<String?> _getBiliTicket() async {
++    final now = DateTime.now();
++    if (_biliTicket != null &&
++        _biliTicketAt != null &&
++        now.difference(_biliTicketAt!) < const Duration(hours: 6)) {
++      return _biliTicket;
++    }
++    try {
++      final ts = '${now.millisecondsSinceEpoch ~/ 1000}';
++      final sign = Hmac(
++        sha256,
++        utf8.encode('XgwSnGZ1p'),
++      ).convert(utf8.encode('ts$ts')).toString();
++      final uri = Uri.https(
++        'api.bilibili.com',
++        '/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket',
++        {'key_id': 'ec02', 'hexsign': sign, 'context[ts]': ts, 'csrf': ''},
++      );
++      final response = await _getJson(
++        uri,
++        method: 'POST',
++        headers: {'User-Agent': _userAgent},
++      );
++      final data = _map(response['data']);
++      final ticket = _string(data['ticket']);
++      if (_int(response['code']) == 0 && ticket.isNotEmpty) {
++        _biliTicket = ticket;
++        _biliTicketAt = now;
++        return ticket;
++      }
++    } catch (_) {
++      // Search can still work with a plain request on some networks.
++    }
++    return null;
++  }
++
++  void _checkBili(Map<String, dynamic> response) {
++    final code = _int(response['code']);
++    if (code == 0) return;
++    final message = code == -412
++        ? '访问过于频繁，请稍后再试'
++        : code == -101
++        ? '需要登录后才能查看'
++        : 'B 站内容加载失败，请稍后重试';
++    throw MusicSourceException('bilibili_$code', message);
++  }
++
++  Future<Map<String, dynamic>> _getJson(
++    Uri uri, {
++    Map<String, String> headers = const {},
++    String method = 'GET',
++    String? body,
++  }) async {
++    try {
++      final request = await _client.openUrl(method, uri);
++      request.followRedirects = true;
++      request.maxRedirects = 5;
++      headers.forEach(request.headers.set);
++      request.headers.set(
++        HttpHeaders.acceptHeader,
++        'application/json,text/plain,*/*',
++      );
++      if (body != null) {
++        request.headers.contentType = ContentType.json;
++        request.write(body);
++      }
++      final response = await request.close().timeout(_requestTimeout);
++      final builder = BytesBuilder(copy: false);
++      await for (final chunk in response.timeout(_requestTimeout)) {
++        builder.add(chunk);
++        if (builder.length > _maxBodyBytes) {
++          throw const MusicSourceException(
++            'response_too_large',
++            '返回内容过大，请稍后重试',
++          );
++        }
++      }
++      final bytes = builder.takeBytes();
++      if (response.statusCode < 200 || response.statusCode >= 300) {
++        throw MusicSourceException(
++          'http_${response.statusCode}',
++          response.statusCode == 429 ? '访问过于频繁，请稍后再试' : '服务暂时不可用，请稍后重试',
++        );
++      }
++      final decoded = utf8.decode(bytes, allowMalformed: true).trim();
++      final parsed = jsonDecode(decoded);
++      if (parsed is! Map) {
++        throw const MusicSourceException('invalid_response', '返回内容格式无效');
++      }
++      return Map<String, dynamic>.from(parsed);
++    } on MusicSourceException {
++      rethrow;
++    } on TimeoutException {
++      throw const MusicSourceException('timeout', '网络超时，请稍后重试');
++    } on SocketException {
++      throw const MusicSourceException('offline', '网络不可用，请检查连接');
++    } on HandshakeException {
++      throw const MusicSourceException('offline', '网络连接失败，请稍后重试');
++    } on FormatException {
++      throw const MusicSourceException('invalid_response', '内容解析失败，请稍后重试');
++    } catch (error, stack) {
++      AppLog.instance.write(
++        AppLogLevel.warning,
++        'music',
++        'Music source request failed',
++        error: error,
++        stackTrace: stack,
++      );
++      throw const MusicSourceException('network', '加载失败，请稍后重试');
++    }
++  }
++
++  static Map<String, dynamic> _map(Object? value) =>
++      value is Map ? Map<String, dynamic>.from(value) : <String, dynamic>{};
++
++  static String _string(Object? value) => value == null ? '' : value.toString();
++
++  static int _int(Object? value) {
++    if (value is int) return value;
++    if (value is num && value.isFinite) return value.toInt();
++    if (value is String) return int.tryParse(value) ?? 0;
++    return 0;
++  }
++
++  static Uri? _normalizeUrl(String value) {
++    if (value.isEmpty) return null;
++    final normalized = value.startsWith('//') ? 'https:$value' : value;
++    final uri = Uri.tryParse(normalized);
++    if (uri == null ||
++        !const {'http', 'https'}.contains(uri.scheme) ||
++        uri.host.isEmpty ||
++        uri.userInfo.isNotEmpty) {
++      return null;
++    }
++    return uri;
++  }
++
++  static Uri? _normalizeCover(String value) {
++    final uri = _normalizeUrl(value);
++    return uri != null && uri.scheme == 'http'
++        ? uri.replace(scheme: 'https')
++        : uri;
++  }
++
++  static String _cleanTitle(String value) {
++    var text = value
++        .replaceAll(RegExp(r'<[^>]+>'), '')
++        .replaceAll('&amp;', '&')
++        .replaceAll('&lt;', '<')
++        .replaceAll('&gt;', '>')
++        .replaceAll('&quot;', '"')
++        .replaceAll('&#39;', "'")
++        .replaceAll('&nbsp;', ' ');
++    return text.replaceAll(RegExp(r'\s+'), ' ').trim();
++  }
++
++  static Duration _parseClock(String value) {
++    final parts = value
++        .split(':')
++        .map((part) => int.tryParse(part) ?? 0)
++        .toList();
++    if (parts.isEmpty) return Duration.zero;
++    if (parts.length == 1) return Duration(seconds: parts.first);
++    if (parts.length == 2) {
++      return Duration(minutes: parts[0], seconds: parts[1]);
++    }
++    return Duration(hours: parts[0], minutes: parts[1], seconds: parts[2]);
++  }
++}
+diff --git a/lib/services/player_service.dart b/lib/services/player_service.dart
+index c7bea5a..4d0ff9d 100644
+--- a/lib/services/player_service.dart
++++ b/lib/services/player_service.dart
+@@ -9,6 +9,7 @@ import '../api/xmly_client.dart';
+ import '../api/xmly_catalogue.dart';
+ import '../api/xmly_discovery.dart';
+ import '../api/xmly_history.dart';
++import '../models/music_models.dart';
+ import '../models/xmly_models.dart';
+ import '../storage/app_storage.dart';
+ import 'account_service.dart';
+@@ -18,8 +19,10 @@ import 'audio_driver.dart';
+ import 'close_sequence.dart';
+ import 'download_service.dart';
+ import 'media_pipeline.dart';
++import 'music_source_service.dart';
+ import 'official_progress.dart';
+ import 'playback_policy.dart';
++import 'remote_audio_proxy.dart';
+ import 'usage_ledger.dart';
+ 
+ export 'audio_driver.dart';
+@@ -112,6 +115,7 @@ class PlayerService {
+     required this.downloads,
+     required this.pipeline,
+     required this.anonymous,
++    required this.musicSources,
+     AudioDriver? driver,
+     this.prepareDownload,
+     this.confirmDownload,
+@@ -216,6 +220,7 @@ class PlayerService {
+   final DownloadService downloads;
+   final MediaPipeline pipeline;
+   final XmlyClient anonymous;
++  final MusicSourceService musicSources;
+   final AudioDriver _driver;
+   final Future<DownloadBatch> Function(List<Track>, {String? accountIdentity})?
+   prepareDownload;
+@@ -236,6 +241,8 @@ class PlayerService {
+   int? _pendingSleepRevision;
+   AudioProxy? _proxy;
+   Future<AudioProxy>? _proxyOpening;
++  RemoteAudioProxy? _externalProxy;
++  Future<RemoteAudioProxy>? _externalProxyOpening;
+   PlaybackSource? _source;
+   List<Track> _queue = [];
+   Map<String, String> _queueAccountIdentities = {};
+@@ -257,6 +264,8 @@ class PlayerService {
+         ? '听更新'
+         : queueSource == 'album'
+         ? '专辑 $sourceAlbumId'
++        : queueSource == 'external'
++        ? '音乐队列'
+         : '自选队列';
+   }
+ 
+@@ -389,6 +398,7 @@ class PlayerService {
+     AppLog.instance.trace(
+       "lib/services/player_service.dart::PlayerService.libraryIdentity.get",
+     );
++    if (current?.isExternal == true) return 'anonymous';
+     return _queueAccountIdentities[current?.id] ??
+         accounts.activeClient?.identity ??
+         'anonymous';
+@@ -577,6 +587,7 @@ class PlayerService {
+         failure is DownloadStopped ||
+         failure is ArgumentError ||
+         failure is FormatException ||
++        failure is MusicSourceException ||
+         failure is XmlyException &&
+             const {
+               'cancelled',
+@@ -621,6 +632,7 @@ class PlayerService {
+       "lib/services/player_service.dart::PlayerService._message",
+     );
+ 
++    if (failure is MusicSourceException) return failure.message;
+     if (failure is XmlyException) {
+       switch (failure.code) {
+         case 'paid_content':
+@@ -1189,6 +1201,38 @@ class PlayerService {
+     });
+   }
+ 
++  /// Replaces the queue with tracks resolved by Bilibili, NetEase, or QQ.
++  ///
++  /// These tracks keep using the same audio driver, speed, volume, sleep
++  /// timer, system media session, and compact player as Ximalaya content.
++  Future<void> playExternalQueue(List<Track> tracks, int index) {
++    AppLog.instance.trace(
++      "lib/services/player_service.dart::PlayerService.playExternalQueue",
++    );
++    return _run(() async {
++      final snapshot = List<Track>.unmodifiable(tracks);
++      if (snapshot.isEmpty ||
++          snapshot.length > xmlyMaxQueueTracks ||
++          index < 0 ||
++          index >= snapshot.length ||
++          snapshot.any((track) => !track.isExternal) ||
++          snapshot.map((track) => track.id).toSet().length != snapshot.length) {
++        throw const XmlyException('invalid_external_queue', '播放队列无效，请重新选择');
++      }
++      final request = _newRequest();
++      ++generation;
++      await _enqueueCommand(() async {
++        if (request != _request) return;
++        await _stopSource(localTarget: snapshot[index]);
++        await _saveQueue(snapshot, index, '', source: 'external');
++        _queue = snapshot;
++        cursor = index;
++        sourceAlbumId = '';
++        await _openCurrent(request);
++      });
++    });
++  }
++
+   Future<void> playQueueItem(int index) {
+     AppLog.instance.trace(
+       "lib/services/player_service.dart::PlayerService.playQueueItem",
+@@ -1932,6 +1976,7 @@ class PlayerService {
+       "lib/services/player_service.dart::PlayerService._restoreCloudProgress",
+     );
+ 
++    if (track.isExternal) return;
+     final client = _historyClient;
+     if (client == null || !client.accountAvailable) return;
+     final identity = client.cacheIdentity;
+@@ -2185,14 +2230,17 @@ class PlayerService {
+       }
+     }
+     try {
++      final external = track.isExternal;
+       final resume = saved ?? knownProgress?.position ?? 0.0;
+-      await ledger.startWatch(
+-        identity: source.identity,
+-        trackId: track.id,
+-        requiresReward: source.requiresReward,
+-        prepaid: source.kind != 'online',
+-        speed: settings.speed,
+-      );
++      if (!external) {
++        await ledger.startWatch(
++          identity: source.identity,
++          trackId: track.id,
++          requiresReward: source.requiresReward,
++          prepaid: source.kind != 'online',
++          speed: settings.speed,
++        );
++      }
+       _completedTrackId = null;
+       _endSeekPosition = null;
+       _actual = false;
+@@ -2230,8 +2278,11 @@ class PlayerService {
+         await _stopSource();
+         return;
+       }
+-      _official.start('player', track, source.identity);
+-      if (!settings.disableCloudResume && saved == null && !manualReplay) {
++      if (!external) _official.start('player', track, source.identity);
++      if (!external &&
++          !settings.disableCloudResume &&
++          saved == null &&
++          !manualReplay) {
+         unawaited(
+           _restoreCloudProgress(track, source, request, epoch, knownProgress),
+         );
+@@ -2351,6 +2402,7 @@ class PlayerService {
+       "lib/services/player_service.dart::PlayerService._prepare",
+     );
+ 
++    if (track.isExternal) return _prepareExternal(track, request);
+     final identity = libraryIdentity;
+     final local = await _downloaded(track);
+     if (_closed || request != _request) throw const DownloadStopped();
+@@ -2454,6 +2506,45 @@ class PlayerService {
+     }
+   }
+ 
++  Future<PlaybackSource> _prepareExternal(Track track, int request) async {
++    AppLog.instance.trace(
++      "lib/services/player_service.dart::PlayerService._prepareExternal",
++    );
++    final audio = await musicSources.resolve(track);
++    if (_closed || request != _request) throw const DownloadStopped();
++    final proxy = await _externalPlaybackProxy();
++    if (_closed || request != _request) throw const DownloadStopped();
++    final mount = proxy.mount(audio.uri, headers: audio.headers);
++    return PlaybackSource(
++      uri: mount.uri,
++      identity: 'anonymous',
++      kind: 'online',
++      requiresReward: false,
++      release: () async {
++        proxy.unmount(mount.key);
++      },
++    );
++  }
++
++  Future<RemoteAudioProxy> _externalPlaybackProxy() {
++    if (_closed) throw const DownloadStopped();
++    final ready = _externalProxy;
++    if (ready != null) return Future.value(ready);
++    return _externalProxyOpening ??= () async {
++      try {
++        final proxy = await RemoteAudioProxy.start();
++        if (_closed) {
++          await proxy.close();
++          throw const DownloadStopped();
++        }
++        _externalProxy = proxy;
++        return proxy;
++      } finally {
++        _externalProxyOpening = null;
++      }
++    }();
++  }
++
+   DownloadTask? _downloadTask(Track track) {
+     AppLog.instance.trace(
+       'lib/services/player_service.dart::PlayerService._downloadTask',
+@@ -2820,7 +2911,9 @@ class PlayerService {
+           );
+           return;
+         }
+-        _official.start('player', current!, playbackIdentity);
++        if (current!.isXmly) {
++          _official.start('player', current!, playbackIdentity);
++        }
+         _sleepStopped = false;
+         _manualPaused = false;
+         await _playSource(request);
+@@ -2948,6 +3041,7 @@ class PlayerService {
+ 
+     final source = _source;
+     if (source == null ||
++        current?.isExternal == true ||
+         _atEnd ||
+         _sleepStopping ||
+         !snapshot.playing ||
+@@ -3157,7 +3251,7 @@ class PlayerService {
+       speed: rate,
+       stateAlreadyRecorded: stateAlreadyRecorded,
+     );
+-    if (_actual && _cloudResumeEpoch != _epoch)
++    if (_actual && current?.isXmly == true && _cloudResumeEpoch != _epoch)
+       await _official.observe(
+         'player',
+         _observedPosition,
+@@ -3728,9 +3822,11 @@ class PlayerService {
+             : <String, dynamic>{};
+         // Keep recent positions bounded; replacing an entry moves it to the end.
+         progress.remove(track.id);
+-        final metadata = track.toJson()
+-          ..remove('raw')
+-          ..remove('intro');
++        final metadata = track.toJson()..remove('intro');
++        // External providers resolve playback from a few small identifiers in
++        // raw (aid/cid/song id). Keep them so "继续收听" can restart the track
++        // after an app relaunch. Ximalaya metadata remains compact.
++        if (track.isXmly) metadata.remove('raw');
+         if (observedDuration > 0) metadata['duration'] = observedDuration;
+         progress[track.id] = {
+           'position': actualPosition,
+@@ -3745,7 +3841,7 @@ class PlayerService {
+       });
+     }
+     _savedAt = _clock().millisecondsSinceEpoch;
+-    if (sync && _cloudResumeEpoch != _epoch)
++    if (sync && track.isXmly && _cloudResumeEpoch != _epoch)
+       await _official.observe('player', actualPosition, terminal: terminal);
+   }
+ 
+@@ -4508,6 +4604,12 @@ class PlayerService {
+           // Preparation observes startup failures; no listener remains to close.
+         }
+         await _proxy?.close();
++        try {
++          await _externalProxyOpening;
++        } catch (_) {
++          // Preparation observes startup failures; no listener remains to close.
++        }
++        await _externalProxy?.close();
+       },
+       () async {
+         AppLog.instance.trace(
+diff --git b/lib/services/remote_audio_proxy.dart b/lib/services/remote_audio_proxy.dart
+new file mode 100644
+index 0000000..b34ceed
+--- /dev/null
++++ b/lib/services/remote_audio_proxy.dart
+@@ -0,0 +1,150 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:math';
++
++/// A capability-token loopback URL for one short-lived external audio stream.
++class RemoteAudioMount {
++  const RemoteAudioMount({required this.key, required this.uri});
++
++  final String key;
++  final Uri uri;
++}
++
++class _RemoteSource {
++  const _RemoteSource(this.uri, this.headers);
++
++  final Uri uri;
++  final Map<String, String> headers;
++}
++
++/// Loopback-only Range proxy for temporary music-source URLs.
++///
++/// The media driver only accepts local/loopback sources. This proxy keeps that
++/// boundary intact while forwarding provider headers and byte ranges upstream.
++/// Mounts are held in memory and never persisted.
++class RemoteAudioProxy {
++  RemoteAudioProxy._(this._server, this._token)
++    : _client = HttpClient()..autoUncompress = false;
++
++  final HttpServer _server;
++  final String _token;
++  final HttpClient _client;
++  final _mounts = <String, _RemoteSource>{};
++  final _random = Random.secure();
++  bool _closed = false;
++
++  static Future<RemoteAudioProxy> start() async {
++    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++    final random = Random.secure();
++    final token = base64UrlEncode(
++      List<int>.generate(32, (_) => random.nextInt(256)),
++    ).replaceAll('=', '');
++    final proxy = RemoteAudioProxy._(server, token);
++    server.listen((request) {
++      unawaited(proxy._serve(request));
++    });
++    return proxy;
++  }
++
++  RemoteAudioMount mount(Uri uri, {Map<String, String> headers = const {}}) {
++    if (_closed) throw StateError('音频代理已关闭');
++    if (!const {'http', 'https'}.contains(uri.scheme) ||
++        uri.host.isEmpty ||
++        uri.userInfo.isNotEmpty) {
++      throw ArgumentError('无效的音频地址');
++    }
++    final key = base64UrlEncode(
++      List<int>.generate(24, (_) => _random.nextInt(256)),
++    ).replaceAll('=', '');
++    _mounts[key] = _RemoteSource(uri, Map.unmodifiable(headers));
++    return RemoteAudioMount(
++      key: key,
++      uri: Uri(
++        scheme: 'http',
++        host: '127.0.0.1',
++        port: _server.port,
++        path: '/$_token/$key',
++      ),
++    );
++  }
++
++  void unmount(String key) {
++    _mounts.remove(key);
++  }
++
++  Future<void> _serve(HttpRequest request) async {
++    final response = request.response;
++    var headersSent = false;
++    try {
++      final segments = request.uri.pathSegments;
++      final source =
++          segments.length == 2 && segments[0] == _token && !request.uri.hasQuery
++          ? _mounts[segments[1]]
++          : null;
++      if (source == null || request.headers.value('origin') != null) {
++        response.statusCode = HttpStatus.notFound;
++        await response.close();
++        return;
++      }
++      if (request.method != 'GET' && request.method != 'HEAD') {
++        response.statusCode = HttpStatus.methodNotAllowed;
++        response.headers.set(HttpHeaders.allowHeader, 'HEAD, GET');
++        await response.close();
++        return;
++      }
++      final upstreamRequest = await _client.openUrl(request.method, source.uri);
++      upstreamRequest.followRedirects = true;
++      upstreamRequest.maxRedirects = 5;
++      source.headers.forEach(upstreamRequest.headers.set);
++      upstreamRequest.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
++      final range = request.headers.value(HttpHeaders.rangeHeader);
++      if (range != null) {
++        upstreamRequest.headers.set(HttpHeaders.rangeHeader, range);
++      }
++      final upstream = await upstreamRequest.close();
++      response.statusCode = upstream.statusCode;
++      for (final name in const [
++        HttpHeaders.contentTypeHeader,
++        HttpHeaders.contentLengthHeader,
++        HttpHeaders.contentRangeHeader,
++        HttpHeaders.lastModifiedHeader,
++        HttpHeaders.etagHeader,
++        HttpHeaders.cacheControlHeader,
++        'accept-ranges',
++      ]) {
++        final value = upstream.headers.value(name);
++        if (value != null) response.headers.set(name, value);
++      }
++      headersSent = true;
++      if (request.method == 'HEAD') {
++        await response.close();
++        await upstream.drain<void>();
++        return;
++      }
++      await response.addStream(upstream);
++      await response.close();
++    } catch (_) {
++      if (!headersSent) {
++        try {
++          response.statusCode = HttpStatus.badGateway;
++        } catch (_) {
++          // Headers were already sent by another path.
++        }
++      }
++      try {
++        await response.close();
++      } catch (_) {
++        // The listener disconnected or the response was already closed.
++      }
++    }
++  }
++
++  Future<void> close() async {
++    if (_closed) return;
++    _closed = true;
++    _mounts.clear();
++    _client.close(force: true);
++    await _server.close(force: true);
++  }
++}
+diff --git b/licenses/music/LICENSE-bili-fm.txt b/licenses/music/LICENSE-bili-fm.txt
+new file mode 100644
+index 0000000..f49a4e1
+--- /dev/null
++++ b/licenses/music/LICENSE-bili-fm.txt
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+\ No newline at end of file
+diff --git b/licenses/music/LICENSE-listen1.txt b/licenses/music/LICENSE-listen1.txt
+new file mode 100644
+index 0000000..c2312c1
+--- /dev/null
++++ b/licenses/music/LICENSE-listen1.txt
+@@ -0,0 +1,20 @@
++The MIT License (MIT)
++
++Copyright (c) 2016 Listen 1
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+\ No newline at end of file
