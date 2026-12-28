@@ -2996,6 +2996,7 @@ final appIconPaths = <IconData, List<List<double>>>{
   Icons.key: _KeyRound,
   Icons.keyboard_arrow_down: _ChevronDown,
   Icons.keyboard_arrow_down_rounded: _ChevronDown,
+  Icons.library_music: _Library,
   Icons.library_music_outlined: _Library,
   Icons.link_off: _LinkHorizontalOff,
   Icons.menu: _Menu,
