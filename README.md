@@ -13,7 +13,7 @@
 
 XMPlus Music 在保留 XMPlus 原有喜马拉雅浏览、播放与下载能力的基础上，新增独立的「音乐」入口，聚合 B 站、网易云音乐和 QQ 音乐的公开搜索结果，并复用同一套播放队列与系统媒体控制。
 
-本次发布版本为 `1.3.2`（Android `versionCode 2025`），安装包仅提供 `arm64-v8a`。
+本次发布版本为 `1.3.3`（Android `versionCode 2026`），安装包仅提供 `arm64-v8a`。该版本修复音乐导航图标缺失导致的崩溃，并重新生成 Android 插件注册，修复启动时插件未注册的问题。
 
 ## 功能特性
 
@@ -51,13 +51,13 @@ XMPlus Music 在保留 XMPlus 原有喜马拉雅浏览、播放与下载能力�
 
 当前发布：
 
-- [XMPlus-Music-1.3.2-arm64-v8a.apk](https://github.com/maxco1919/XM-MUSIC/releases/latest/download/XMPlus-Music-1.3.2-arm64-v8a.apk)（39,187,335 字节）
-- [SHA-256 校验文件](https://github.com/maxco1919/XM-MUSIC/releases/latest/download/XMPlus-Music-1.3.2-arm64-v8a.apk.sha256)
+- [XMPlus-Music-1.3.3-arm64-v8a.apk](https://github.com/maxco1919/XM-MUSIC/releases/latest/download/XMPlus-Music-1.3.3-arm64-v8a.apk)（39,266,779 字节）
+- [SHA-256 校验文件](https://github.com/maxco1919/XM-MUSIC/releases/latest/download/XMPlus-Music-1.3.3-arm64-v8a.apk.sha256)
 
 SHA-256：
 
 ```text
-7303cf73e9bd9bfafe5c4478a95831fa00420d6d9238977032f90a7eee1a71f3
+d840acbfd42772e7868d0726830f4b7547e4f83b82c7d559ae410de8f6ea56a8
 ```
 
 校验方式：
